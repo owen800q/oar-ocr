@@ -16,14 +16,23 @@
 //! - `minicpm_ocr` - MiniCPM-OCR 1.0 region recognition and PP-DocLayout
 //!   page parsing (SigLIP vision + Qwen3.5)
 //! - `monkeyocrv2` - MonkeyOCRv2-S/B-Parsing full-page and region parsing
+//! - `chandra_ocr` - Chandra OCR 2 page OCR to HTML layout blocks and Markdown (Qwen3.5; modified OpenRAIL-M
+//!   weights license)
+//! - `infinity_parser2` - Infinity-Parser2-Flash end-to-end layout JSON and Markdown page parsing (Qwen3.5)
 //! - `jina_ocr` - jina-ocr-v1 end-to-end page-to-Markdown parser (SAM+CLIP
 //!   DeepEncoder over a DeepSeek-V2 MoE decoder)
+//! - `lighton_ocr` - LightOnOCR-3 (0.8B, 1B, 4B) end-to-end page transcription and grounded layout blocks
+//!   (Qwen3.5, or Pixtral vision + Qwen3 for the 1B)
 //! - `teleocr` - TeleOCR document parsing VLM (Qwen2.5-VL backbone
 //!   with a windowed vision tower)
+//! - `typhoon_ocr` - Typhoon OCR V2 (0.8B, 2B) Thai and English layout JSON page parsing, key-information
+//!   extraction and questions (Qwen3.5)
 //! - `ocria` - OCRia-1 end-to-end page-to-Markdown parser (Qwen3.5-4B, on the Xiaomi-OCR-0 engine)
 //! - `ovisocr2` - OvisOCR2 end-to-end page-to-Markdown parser (Qwen3.5)
 //! - `ovisocr3` - OvisOCR3 Markdown, structured-page, and region recognition (Qwen3.5)
 //! - `oxr` - SoMark OXR-1.0 region recognition and PP-DocLayout page parsing
+//! - `venusocr` - VenusOCR 2.0 region recognition with optional PTPv2 speculative decoding, and PP-DocLayoutV3 page
+//!   parsing (SigLIP NaViT vision + Qwen3)
 //! - `unlimited_ocr` - Unlimited-OCR-2 single- and multi-page parsing
 //!   (DeepEncoder + DeepSeek-V2 MoE with DASH block-sparse attention)
 //! - `wevisdoc` - WeVisDoc end-to-end page-to-Markdown parser (Qwen3-VL
@@ -73,6 +82,8 @@ pub mod render;
 pub(crate) mod runtime;
 
 // Core model modules
+#[path = "models/chandra_ocr/mod.rs"]
+pub mod chandra_ocr;
 pub mod crop;
 pub mod doc_parser;
 pub mod error;
@@ -83,9 +94,13 @@ pub mod glmocr;
 pub mod hpd_parsing;
 #[path = "models/hunyuanocr/mod.rs"]
 pub mod hunyuanocr;
+#[path = "models/infinity_parser2/mod.rs"]
+pub mod infinity_parser2;
 #[path = "models/jina_ocr/mod.rs"]
 pub mod jina_ocr;
 pub mod layout;
+#[path = "models/lighton_ocr/mod.rs"]
+pub mod lighton_ocr;
 #[path = "models/mineru/mod.rs"]
 pub mod mineru;
 #[path = "models/mineru_diffusion/mod.rs"]
@@ -111,9 +126,13 @@ pub mod pp_doclayout;
 pub mod structure;
 #[path = "models/teleocr/mod.rs"]
 pub mod teleocr;
+#[path = "models/typhoon_ocr/mod.rs"]
+pub mod typhoon_ocr;
 #[path = "models/unlimited_ocr/mod.rs"]
 pub mod unlimited_ocr;
 pub mod utils;
+#[path = "models/venusocr/mod.rs"]
+pub mod venusocr;
 #[path = "models/wevisdoc/mod.rs"]
 pub mod wevisdoc;
 #[path = "models/xiaomi_ocr/mod.rs"]
@@ -129,12 +148,15 @@ pub use paddleocr_vl::{
     PaddleOcrVl, PaddleOcrVlConfig, PaddleOcrVlImageProcessorConfig, PaddleOcrVlTask,
 };
 
+pub use chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions, ChandraOcr2Task};
 pub use glmocr::{GlmOcr, GlmOcrLoadOptions};
 pub use hpd_parsing::{HpdGenerationConfig, HpdOutput, HpdParsing, HpdRuntimeStats};
 pub use hunyuanocr::{
     DFlashConfig, DFlashTargetConfig, HunyuanOcr, HunyuanOcrParseOptions, HunyuanOcrVersion,
 };
+pub use infinity_parser2::{InfinityParser2, InfinityParser2ParseOptions, InfinityParser2Task};
 pub use jina_ocr::{JinaOcr, JinaOcrLoadOptions, JinaOcrParseOptions};
+pub use lighton_ocr::{LightOnOcr3, LightOnOcr3Mode, LightOnOcr3ParseOptions, LightOnOcr3Variant};
 pub use mineru::{MinerU, MinerUParseOptions};
 pub use mineru_diffusion::{
     DiffusionGenerationConfig, MinerUDiffusion, MinerUDiffusionParseOptions,
@@ -146,9 +168,11 @@ pub use ovisocr2::{OvisOcr2, OvisOcr2ParseOptions};
 pub use ovisocr3::{OvisOcr3, OvisOcr3ParseMode, OvisOcr3ParseOptions};
 pub use oxr::{Oxr, OxrGenerationOptions, OxrTask};
 pub use teleocr::{TeleOcr, TeleOcrTask};
+pub use typhoon_ocr::{TyphoonOcr2, TyphoonOcr2ParseOptions, TyphoonOcr2Task};
 pub use unlimited_ocr::{
     UnlimitedOcr, UnlimitedOcrGenerationOptions, UnlimitedOcrParseOptions, UnlimitedOcrViewMode,
 };
+pub use venusocr::{VenusOcr, VenusOcrTask};
 pub use wevisdoc::{WeVisDoc, WeVisDocParseOptions};
 pub use xiaomi_ocr::{XiaomiOcr, XiaomiOcrParseOptions};
 pub use youtu_parsing_omni::{YoutuParsingOmni, YoutuParsingOmniParseOptions};
