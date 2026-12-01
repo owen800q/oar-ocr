@@ -2,10 +2,13 @@ use std::{fs, path::Path, process::Command};
 
 const MIN_CUDA_COMPUTE_CAP: u32 = 80;
 const MODEL_MODULES: &[&str] = &[
+    "chandra_ocr",
     "glmocr",
     "hpd_parsing",
     "hunyuanocr",
+    "infinity_parser2",
     "jina_ocr",
+    "lighton_ocr",
     "mineru",
     "mineru_diffusion",
     "minicpm_ocr",
@@ -17,7 +20,9 @@ const MODEL_MODULES: &[&str] = &[
     "paddleocr_vl",
     "pp_doclayout",
     "teleocr",
+    "typhoon_ocr",
     "unlimited_ocr",
+    "venusocr",
     "wevisdoc",
     "xiaomi_ocr",
     "youtu_parsing_omni",

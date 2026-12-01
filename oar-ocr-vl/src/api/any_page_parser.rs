@@ -5,12 +5,15 @@ use crate::api::download::AnyPageParserPretrainedOptions;
 use crate::api::error::Error;
 use crate::api::page_parser::PageParser;
 use crate::api::recognition::{DocParserOptions, RecognitionBackend};
+use crate::chandra_ocr::{ChandraOcr2, ChandraOcr2ParseOptions};
 use crate::document::page::PageDocument;
 use crate::glmocr::GlmOcr;
 use crate::hpd_parsing::{HpdGenerationConfig, HpdParsing};
 use crate::hunyuanocr::{HunyuanOcr, HunyuanOcrParseOptions};
+use crate::infinity_parser2::{InfinityParser2, InfinityParser2ParseOptions};
 use crate::jina_ocr::{JinaOcr, JinaOcrParseOptions};
 use crate::layout::LayoutSource;
+use crate::lighton_ocr::{LightOnOcr3, LightOnOcr3ParseOptions, LightOnOcr3Variant};
 use crate::mineru::{MinerU, MinerUParseOptions};
 use crate::mineru_diffusion::{MinerUDiffusion, MinerUDiffusionParseOptions};
 use crate::minicpm_ocr::MiniCpmOcr;
@@ -24,7 +27,9 @@ use crate::paddleocr_vl::PaddleOcrVl;
 use crate::pipeline::page_parser::{LayoutPageParser, LayoutPageParserOptions};
 use crate::pp_doclayout::PpDocLayout;
 use crate::teleocr::TeleOcr;
+use crate::typhoon_ocr::{TyphoonOcr2, TyphoonOcr2ParseOptions};
 use crate::unlimited_ocr::{UnlimitedOcr, UnlimitedOcrParseOptions};
+use crate::venusocr::VenusOcr;
 use crate::wevisdoc::{WeVisDoc, WeVisDocParseOptions};
 use crate::xiaomi_ocr::{XiaomiOcr, XiaomiOcrParseOptions};
 use crate::youtu_parsing_omni::{YoutuParsingOmni, YoutuParsingOmniParseOptions};
@@ -145,6 +150,28 @@ pub enum AnyPageParserModel {
     YoutuParsingOmni,
     /// llamaindex/OCRia-1. Weights and system prompt are subject to the OCRia-1 Model and Code License.
     Ocria,
+    /// flow3rdown/VenusOCR (VenusOCR 2.0).
+    VenusOcr,
+    /// iapp/OpenThai2.2-OCR-Markdown-20261127, with the OpenThai package's Markdown conventions.
+    OpenThai22Markdown,
+    /// lightonai/LightOnOCR-3-0.8B, in transcription mode.
+    LightOnOcr3_0_8B,
+    /// lightonai/LightOnOCR-3-1B, in transcription mode.
+    LightOnOcr3_1B,
+    /// lightonai/LightOnOCR-3-4B, in transcription mode.
+    LightOnOcr3_4B,
+    /// infly/Infinity-Parser2-Flash, with the doc2json prompt.
+    InfinityParser2Flash,
+    /// typhoon-ai/typhoon-ocr2-0.8b, full-page parsing. The weights are also subject to the OpenTyphoon
+    /// Terms and Conditions (<https://opentyphoon.ai/tac>).
+    TyphoonOcr2_0_8B,
+    /// typhoon-ai/typhoon-ocr2-2b, full-page parsing. The weights are also subject to the OpenTyphoon
+    /// Terms and Conditions (<https://opentyphoon.ai/tac>).
+    TyphoonOcr2_2B,
+    /// datalab-to/chandra-ocr-2, with the layout prompt. The weights are under a modified OpenRAIL-M license
+    /// (research, personal use, and organizations under $2M in revenue or funding; no competitors of Datalab),
+    /// whose terms also apply to the output; see [`ChandraOcr2`].
+    ChandraOcr2,
 }
 
 /// The canonical ID table backing [`AnyPageParserModel`] string conversions.
@@ -181,6 +208,10 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
         "iapp/OpenThai2.0-OCR-Markdown",
         AnyPageParserModel::OpenThaiMarkdown,
     ),
+    (
+        "iapp/OpenThai2.2-OCR-Markdown-20261127",
+        AnyPageParserModel::OpenThai22Markdown,
+    ),
     ("llamaindex/OCRia-1", AnyPageParserModel::Ocria),
     ("ATH-MaaS/OvisOCR2", AnyPageParserModel::OvisOcr2),
     ("ATH-MaaS/OvisOCR3", AnyPageParserModel::OvisOcr3),
@@ -204,6 +235,32 @@ const MODEL_IDS: &[(&str, AnyPageParserModel)] = &[
         "tencent/Youtu-Parsing-Omni",
         AnyPageParserModel::YoutuParsingOmni,
     ),
+    ("flow3rdown/VenusOCR", AnyPageParserModel::VenusOcr),
+    (
+        "lightonai/LightOnOCR-3-0.8B",
+        AnyPageParserModel::LightOnOcr3_0_8B,
+    ),
+    (
+        "lightonai/LightOnOCR-3-1B",
+        AnyPageParserModel::LightOnOcr3_1B,
+    ),
+    (
+        "lightonai/LightOnOCR-3-4B",
+        AnyPageParserModel::LightOnOcr3_4B,
+    ),
+    (
+        "infly/Infinity-Parser2-Flash",
+        AnyPageParserModel::InfinityParser2Flash,
+    ),
+    (
+        "typhoon-ai/typhoon-ocr2-0.8b",
+        AnyPageParserModel::TyphoonOcr2_0_8B,
+    ),
+    (
+        "typhoon-ai/typhoon-ocr2-2b",
+        AnyPageParserModel::TyphoonOcr2_2B,
+    ),
+    ("datalab-to/chandra-ocr-2", AnyPageParserModel::ChandraOcr2),
 ];
 
 impl AnyPageParserModel {
@@ -230,6 +287,7 @@ impl AnyPageParserModel {
             Self::MonkeyOcrV2B => "zenosai/MonkeyOCRv2-B-Parsing",
             Self::Nemotron35Parse => "nvidia/Nemotron-3.5-Parse",
             Self::OpenThaiMarkdown => "iapp/OpenThai2.0-OCR-Markdown",
+            Self::OpenThai22Markdown => "iapp/OpenThai2.2-OCR-Markdown-20261127",
             Self::Ocria => "llamaindex/OCRia-1",
             Self::OvisOcr2 => "ATH-MaaS/OvisOCR2",
             Self::OvisOcr3 => "ATH-MaaS/OvisOCR3",
@@ -244,6 +302,14 @@ impl AnyPageParserModel {
             Self::GlmOcr => "zai-org/GLM-OCR",
             Self::TeleOcr => "XingChen-AGI/TeleOCR",
             Self::YoutuParsingOmni => "tencent/Youtu-Parsing-Omni",
+            Self::VenusOcr => "flow3rdown/VenusOCR",
+            Self::LightOnOcr3_0_8B => LightOnOcr3Variant::V0_8B.repo_id(),
+            Self::LightOnOcr3_1B => LightOnOcr3Variant::V1B.repo_id(),
+            Self::LightOnOcr3_4B => LightOnOcr3Variant::V4B.repo_id(),
+            Self::InfinityParser2Flash => crate::infinity_parser2::REPO_ID,
+            Self::TyphoonOcr2_0_8B => "typhoon-ai/typhoon-ocr2-0.8b",
+            Self::TyphoonOcr2_2B => "typhoon-ai/typhoon-ocr2-2b",
+            Self::ChandraOcr2 => crate::chandra_ocr::REPO_ID,
         }
     }
 }
@@ -380,6 +446,15 @@ pub enum AnyPageParser {
     TeleOcr(Box<LayoutPageParser<PpDocLayout, TeleOcr>>),
     /// Youtu-Parsing-Omni model-native JSON page parsing.
     YoutuParsingOmni(Box<YoutuParsingOmni>),
+    VenusOcr(Box<LayoutPageParser<PpDocLayout, VenusOcr>>),
+    /// LightOnOCR-3 end-to-end page transcription.
+    LightOnOcr3(Box<LightOnOcr3>),
+    /// Infinity-Parser2-Flash end-to-end layout JSON page parsing.
+    InfinityParser2(Box<InfinityParser2>),
+    /// Typhoon OCR V2 end-to-end layout JSON page parsing.
+    TyphoonOcr2(Box<TyphoonOcr2>),
+    /// Chandra OCR 2 end-to-end HTML layout page parsing.
+    ChandraOcr2(Box<ChandraOcr2>),
 }
 
 impl From<HpdParsing> for AnyPageParser {
@@ -496,6 +571,36 @@ impl From<LayoutPageParser<PpDocLayout, TeleOcr>> for AnyPageParser {
     }
 }
 
+impl From<LayoutPageParser<PpDocLayout, VenusOcr>> for AnyPageParser {
+    fn from(model: LayoutPageParser<PpDocLayout, VenusOcr>) -> Self {
+        Self::VenusOcr(Box::new(model))
+    }
+}
+
+impl From<LightOnOcr3> for AnyPageParser {
+    fn from(model: LightOnOcr3) -> Self {
+        Self::LightOnOcr3(Box::new(model))
+    }
+}
+
+impl From<InfinityParser2> for AnyPageParser {
+    fn from(model: InfinityParser2) -> Self {
+        Self::InfinityParser2(Box::new(model))
+    }
+}
+
+impl From<TyphoonOcr2> for AnyPageParser {
+    fn from(model: TyphoonOcr2) -> Self {
+        Self::TyphoonOcr2(Box::new(model))
+    }
+}
+
+impl From<ChandraOcr2> for AnyPageParser {
+    fn from(model: ChandraOcr2) -> Self {
+        Self::ChandraOcr2(Box::new(model))
+    }
+}
+
 impl AnyPageParser {
     /// Loads the named parser from a model directory.
     ///
@@ -578,6 +683,9 @@ impl AnyPageParser {
             AnyPageParserModel::Nemotron35Parse | AnyPageParserModel::OpenThaiMarkdown => {
                 NemotronParse::from_dir(model_dir, device)?.into()
             }
+            AnyPageParserModel::OpenThai22Markdown => NemotronParse::from_dir(model_dir, device)?
+                .with_output(crate::nemotron_parse::NemotronParseOutput::OpenThai)
+                .into(),
             AnyPageParserModel::Ocria => Ocria::from_dir(model_dir, device)?.into(),
             AnyPageParserModel::OvisOcr2 => OvisOcr2::from_dir(model_dir, device)?.into(),
             AnyPageParserModel::OvisOcr3 => OvisOcr3::from_dir(model_dir, device)?.into(),
@@ -615,6 +723,27 @@ impl AnyPageParser {
                 TeleOcr::from_dir(model_dir, device)?,
             )
             .into(),
+            AnyPageParserModel::VenusOcr => LayoutPageParser::new(
+                PpDocLayout::from_dir(required_layout_dir(options, model)?, device.clone())?,
+                VenusOcr::from_dir(model_dir, device)?,
+            )
+            .into(),
+            AnyPageParserModel::LightOnOcr3_0_8B => {
+                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V0_8B, device)?.into()
+            }
+            AnyPageParserModel::LightOnOcr3_1B => {
+                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V1B, device)?.into()
+            }
+            AnyPageParserModel::LightOnOcr3_4B => {
+                LightOnOcr3::from_dir(model_dir, LightOnOcr3Variant::V4B, device)?.into()
+            }
+            AnyPageParserModel::InfinityParser2Flash => {
+                InfinityParser2::from_dir(model_dir, device)?.into()
+            }
+            AnyPageParserModel::TyphoonOcr2_0_8B | AnyPageParserModel::TyphoonOcr2_2B => {
+                TyphoonOcr2::from_dir(model_dir, device)?.into()
+            }
+            AnyPageParserModel::ChandraOcr2 => ChandraOcr2::from_dir(model_dir, device)?.into(),
         })
     }
 }
@@ -630,8 +759,8 @@ impl AnyPageParser {
     /// against the hashes the source API publishes, and the snapshot is
     /// published only once complete. The layout checkpoint uses its source's
     /// default revision.
-    /// OpenThai Markdown, Nemotron Parse and OCRia-1 default to pinned Hugging Face releases. Other models default to ModelScope. The
-    /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR) also download
+    /// OpenThai Markdown, Nemotron Parse, OCRia-1, VenusOCR, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2 and Chandra OCR 2 default to pinned Hugging Face releases. Other models default to ModelScope. The
+    /// layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) also download
     /// a PP-DocLayout checkpoint (DEFAULT_LAYOUT_REPO by default) unless the
     /// options point at a local layout directory. Loading then goes
     /// through [`from_dir`](Self::from_dir) with each model's own defaults.
@@ -667,9 +796,45 @@ impl AnyPageParser {
                 "b6d9c95c9542de44ab03744d56b841ed212035e3",
                 crate::nemotron_parse::INFERENCE_FILES,
             )),
+            AnyPageParserModel::OpenThai22Markdown => Some((
+                "a9357989091e4d70310d6fb29de5527b9febe825",
+                crate::nemotron_parse::INFERENCE_FILES,
+            )),
             AnyPageParserModel::Ocria => Some((
                 "489f5fa8f63858545368b9aff44256bbea6e46bc",
                 crate::ocria::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::VenusOcr => Some((
+                "bbbb04c4ef100513f3663a9553baf5045ee3a607",
+                crate::venusocr::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::LightOnOcr3_0_8B => Some((
+                "36d8636925327c671bd8e479c517a004f7566bd9",
+                crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
+            )),
+            AnyPageParserModel::LightOnOcr3_1B => Some((
+                "23d544085c886bbdace647bcfab91203299417e2",
+                crate::lighton_ocr::PIXTRAL_INFERENCE_FILES,
+            )),
+            AnyPageParserModel::LightOnOcr3_4B => Some((
+                "b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+                crate::lighton_ocr::QWEN3_5_INFERENCE_FILES,
+            )),
+            AnyPageParserModel::InfinityParser2Flash => Some((
+                "fd86b0c3ef936b483184c8fb25b4aa75d0c3fdb3",
+                crate::infinity_parser2::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::TyphoonOcr2_0_8B => Some((
+                "199b7b41f6ac6a65bdcc1c560d277f8a2c6e84d7",
+                crate::typhoon_ocr::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::TyphoonOcr2_2B => Some((
+                "ed9f6e3e85c4737e6b6c67f932522afda6b927aa",
+                crate::typhoon_ocr::INFERENCE_FILES,
+            )),
+            AnyPageParserModel::ChandraOcr2 => Some((
+                "af93b47dba1b47b6640c86ccf487ed2260ab9a09",
+                crate::chandra_ocr::INFERENCE_FILES,
             )),
             _ => None,
         };
@@ -715,6 +880,7 @@ impl AnyPageParser {
                 | AnyPageParserModel::TeleOcr
                 | AnyPageParserModel::MiniCpmOcr
                 | AnyPageParserModel::Oxr
+                | AnyPageParserModel::VenusOcr
         )
     }
 }
@@ -780,6 +946,13 @@ impl PageParser for AnyPageParser {
             Self::PaddleOcrVl(model) => model.parse_page(image, &layout_options(model, options)),
             Self::GlmOcr(model) => model.parse_page(image, &layout_options(model, options)),
             Self::TeleOcr(model) => model.parse_page(image, &layout_options(model, options)),
+            Self::VenusOcr(model) => model.parse_page(image, &layout_options(model, options)),
+            Self::LightOnOcr3(model) => model.parse_page(image, &lighton_ocr_options(options)),
+            Self::InfinityParser2(model) => {
+                model.parse_page(image, &infinity_parser2_options(options))
+            }
+            Self::TyphoonOcr2(model) => model.parse_page(image, &typhoon_ocr2_options(options)),
+            Self::ChandraOcr2(model) => model.parse_page(image, &chandra_ocr2_options(options)),
         }
     }
 }
@@ -853,6 +1026,38 @@ fn ovisocr3_options(options: &AnyPageParserOptions) -> OvisOcr3ParseOptions {
 
 fn ocria_options(options: &AnyPageParserOptions) -> OcriaParseOptions {
     let mut model_options = OcriaParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn lighton_ocr_options(options: &AnyPageParserOptions) -> LightOnOcr3ParseOptions {
+    let mut model_options = LightOnOcr3ParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn infinity_parser2_options(options: &AnyPageParserOptions) -> InfinityParser2ParseOptions {
+    let mut model_options = InfinityParser2ParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn typhoon_ocr2_options(options: &AnyPageParserOptions) -> TyphoonOcr2ParseOptions {
+    let mut model_options = TyphoonOcr2ParseOptions::default();
+    if let Some(max_new_tokens) = options.max_new_tokens {
+        model_options.max_new_tokens = max_new_tokens;
+    }
+    model_options
+}
+
+fn chandra_ocr2_options(options: &AnyPageParserOptions) -> ChandraOcr2ParseOptions {
+    let mut model_options = ChandraOcr2ParseOptions::default();
     if let Some(max_new_tokens) = options.max_new_tokens {
         model_options.max_new_tokens = max_new_tokens;
     }
@@ -1069,6 +1274,18 @@ mod tests {
 
         assert_eq!(wevisdoc_options(&unified).max_new_tokens, 777);
         assert_eq!(xiaomi_options(&unified).max_new_tokens, 777);
+        let produced = lighton_ocr_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.mode, LightOnOcr3ParseOptions::default().mode);
+        let produced = infinity_parser2_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.task, InfinityParser2ParseOptions::default().task);
+        let produced = typhoon_ocr2_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.task, TyphoonOcr2ParseOptions::default().task);
+        let produced = chandra_ocr2_options(&unified);
+        assert_eq!(produced.max_new_tokens, 777);
+        assert_eq!(produced.task, ChandraOcr2ParseOptions::default().task);
 
         let produced = ocria_options(&unified);
         assert_eq!(produced.max_new_tokens, 777);

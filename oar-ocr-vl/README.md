@@ -8,19 +8,23 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 
 | Model | Parameters | Inference path |
 |---|---:|---|
+| [Chandra OCR 2](https://huggingface.co/datalab-to/chandra-ocr-2) | 5B | Page OCR to HTML layout blocks with labels and boxes, rendered to Markdown: tables, math, forms, image descriptions and chart data (Qwen3.5; modified OpenRAIL-M weights license) |
 | [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) | 0.9B | External-layout page parsing, text, table, and formula recognition |
 | [HPD-Parsing](https://huggingface.co/PaddlePaddle/HPD-Parsing) | 1B | Model-native hierarchical full-page parsing with forked KV-prefix reuse and optional P-MTP |
 | [HunyuanOCR 1.5 / 1.0](https://huggingface.co/tencent/HunyuanOCR) | 1B | Model-native prompt-driven parsing with optional DFlash decoding for 1.5 |
+| [Infinity-Parser2-Flash](https://huggingface.co/infly/Infinity-Parser2-Flash) | 2B | Model-native page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown, or direct page-to-Markdown (Qwen3.5) |
 | [jina-ocr-v1](https://huggingface.co/jinaai/jina-ocr-v1) | 3B (570M active) | End-to-end page-to-Markdown parsing (SAM+CLIP DeepEncoder over a DeepSeek-V2 MoE decoder) |
+| [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) / [1B](https://huggingface.co/lightonai/LightOnOCR-3-1B) / [4B](https://huggingface.co/lightonai/LightOnOCR-3-4B) | 0.8B / 1B / 4B | Model-native page transcription to Markdown, or grounded layout blocks with labels, boxes, image descriptions, and chart data tables (Qwen3.5; Pixtral + Qwen3 for the 1B) |
 | [MinerU-Diffusion-V1-0320](https://huggingface.co/opendatalab/MinerU-Diffusion-V1-0320-2.5B) | 2.5B | Block-diffusion OCR with two-step structured extraction or single-pass recognition |
 | [MinerU2.5-2509](https://huggingface.co/opendatalab/MinerU2.5-2509-1.2B) | 1.2B | Model-native two-step layout detection and content extraction |
 | [MinerU2.5-Pro-2605](https://huggingface.co/opendatalab/MinerU2.5-Pro-2605-1.2B) | 1.2B | Newer compatible checkpoint using the MinerU2.5 two-step pipeline |
 | [MiniCPM-OCR 1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0) | 1.3B | PP-DocLayout page parsing and text, formula, OTSL table, chart, and seal recognition (SigLIP + Qwen3.5) |
 | [MonkeyOCRv2-B-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-B-Parsing) | 0.7B | Higher-capacity ViT-B variant with the same parsing and recognition tasks |
 | [MonkeyOCRv2-S-Parsing](https://huggingface.co/zenosai/MonkeyOCRv2-S-Parsing) | 0.6B | Model-native layout, end-to-end parsing, text, formula, and OTSL-table recognition |
-| [Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) | 0.63B | Visual-prefix document parsing with content-normalized boxes |
+| [Nemotron-3.5-Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) | 0.63B | Visual-prefix document parsing with content-normalized boxes, with optional DFlash2 decoding |
 | [OCRia-1](https://huggingface.co/llamaindex/OCRia-1) | 4B | Model-native full-page document-to-Markdown parsing: HTML tables, charts as data tables, LaTeX formulas, Mermaid diagrams (Qwen3.5-4B; restricted license) |
 | [OpenThai2.0-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.0-OCR-Markdown) | 0.63B | Printed Thai and English pages with ordered blocks, Markdown and HTML tables |
+| [OpenThai2.2-OCR-Markdown](https://huggingface.co/iapp/OpenThai2.2-OCR-Markdown-20261127) | 0.63B | The 2.2 weights with the OpenThai package's Markdown conventions |
 | [OvisOCR2](https://huggingface.co/ATH-MaaS/OvisOCR2) | 0.8B | Model-native full-page document-to-Markdown parsing |
 | [OvisOCR3](https://huggingface.co/ATH-MaaS/OvisOCR3) | 0.8B | Model-native Markdown or structured page parsing, text, formula, HTML table, and chart recognition |
 | [OXR-1.0](https://huggingface.co/SoMarkAI/OXR-1.0) | 1.4B | PP-DocLayout page parsing and text, formula, HTML table, code, and chemical-structure recognition |
@@ -28,6 +32,8 @@ This crate provides native Rust inference for document VLMs using [Candle](https
 | [PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) | 0.9B | PaddleOCR-VL tasks plus text spotting and seal recognition |
 | [PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) | 0.9B | Region-aware refinement, drop-in compatible with the 1.5 loader |
 | [TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR) | 1.2B | Qwen2.5-VL document parser with text, table (OTSL), formula, code, and layout tasks (formerly NaviDC-OCR) |
+| [Typhoon OCR V2 0.8B](https://huggingface.co/typhoon-ai/typhoon-ocr2-0.8b) / [2B](https://huggingface.co/typhoon-ai/typhoon-ocr2-2b) | 0.8B / 2B | Thai and English page parsing to layout JSON (reading-ordered blocks with categories and boxes) rendered to Markdown; key-information extraction and questions on the 2B (Qwen3.5; OpenTyphoon Terms and Conditions) |
+| [VenusOCR 2.0](https://huggingface.co/flow3rdown/VenusOCR) | 1B | PP-DocLayoutV3 page parsing and text, formula, and OTSL table recognition (SigLIP NaViT + Qwen3), with optional PTPv2 speculative decoding |
 | [Unlimited-OCR-2](https://huggingface.co/baidu/Unlimited-OCR-2) | 3B (570M active) | Single- and multi-page document-to-Markdown parsing (DeepEncoder over a DeepSeek-V2 MoE decoder with DASH block-sparse attention) |
 | [WeVisDoc-2B](https://huggingface.co/tencent/WeVisDoc-2B) / [4B](https://huggingface.co/tencent/WeVisDoc-4B) | 2B / 4B | Model-native full-page document-to-Markdown parsing (Qwen3-VL with DeepStack) |
 | [Xiaomi-OCR-0](https://huggingface.co/SeerRay-Lab/Xiaomi-OCR-0) | 0.8B | Model-native full-page document-to-Markdown parsing and text/table/formula/KIE region prompts (Qwen3.5) |
@@ -43,7 +49,7 @@ See [`examples`](examples) for runnable examples.
 1. **Layout detection** to identify document regions and their reading order. `PpDocLayout` is a native Candle port of PP-DocLayoutV2/V3; any other detector can be plugged in through the `LayoutSource` trait.
 2. **VL-based recognition** to extract content from each region
 
-Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
+Use DocParser with PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, MiniCPM-OCR, VenusOCR, jina-ocr-v1, MonkeyOCRv2, OvisOCR2, OvisOCR3, WeVisDoc, Xiaomi-OCR-0, HunyuanOCR, MinerU2.5/Pro, or MinerU-Diffusion for externally detected crops. HPD-Parsing and Youtu-Parsing-Omni support their model-native page protocols. For complete pages, prefer each model's native path where available: MonkeyOCRv2 `Layout`/`EndToEnd`, OvisOCR2, OvisOCR3, jina-ocr-v1, WeVisDoc, Xiaomi-OCR-0, LightOnOCR-3, Infinity-Parser2-Flash, Typhoon OCR V2, Chandra OCR 2, HPD-Parsing, and Youtu-Parsing-Omni full-page parsing, HunyuanOCR full-page prompts, and the MinerU two-step extraction examples.
 
 OXR also implements `RecognitionBackend` for text, formula, and table crops, composing with any `LayoutSource` through the shared `LayoutPageParser`/`DocParser` pipeline. Direct model inference additionally supports code and chemical-structure prompts.
 
@@ -95,7 +101,7 @@ let options = AnyPageParserOptions::default().with_max_new_tokens(8192);
 let page = parser.parse_page(&image, &options)?;
 ```
 
-Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
+Construct it from an already-loaded model with `From`: the model-native parsers (`HpdParsing`, `HunyuanOcr`, `JinaOcr`, `MinerU`, `MinerUDiffusion`, `LightOnOcr3`, `InfinityParser2`, `TyphoonOcr2`, `ChandraOcr2`, `MonkeyOcrV2`, `Ocria`, `OvisOcr2`, `UnlimitedOcr`, `WeVisDoc`, `XiaomiOcr`, `YoutuParsingOmni`) and `LayoutPageParser` compositions over `PpDocLayout` (`PaddleOcrVl`, `GlmOcr`, `TeleOcr`, `MiniCpmOcr`, `Oxr`). `AnyPageParserOptions` carries the knobs every parser shares: `max_new_tokens` maps to each model's generation budget (including `MinerUDiffusion`'s `gen_length`), and `region_batch_size` applies to the region-batching parsers (`MinerU` and the layout-composed models); parsers without a matching concept ignore the knob. OXR handles regions one at a time and first predicts their reading order with its own page request; `Oxr::with_reading_order(false)` keeps the detector order instead. Code and chemical-structure regions use OXR's dedicated prompts. The layout detector is any `LayoutSource`; the built-in loader uses PP-DocLayout.
 
 `AnyPageParser::from_dir` loads a named parser from a model directory. The model is always named explicitly by its Hugging Face repo ID (`tencent/HunyuanOCR`, `PaddlePaddle/PaddleOCR-VL-1.5`, …) — most supported models are fine-tunes whose checkpoint configs match their public base models, so the directory cannot identify the model reliably on its own. Each model then loads through its own `from_dir` with its own defaults:
 
@@ -119,7 +125,7 @@ let parser = AnyPageParser::from_dir(AnyPageParserModel::HunyuanOcr, "tencent/Hu
 let model: AnyPageParserModel = "tencent/hunyuanocr".parse()?;
 ```
 
-The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR) require a PP-DocLayout directory in the load options; loading fails with a clear error when it is missing.
+The layout-composed models (PaddleOCR-VL, GLM-OCR, TeleOCR, MiniCPM-OCR, OXR, VenusOCR) require a PP-DocLayout directory in the load options; loading fails with a clear error when it is missing.
 
 With the `auto-download` feature, `AnyPageParser::from_pretrained` downloads the checkpoint named by the model ID when it is not cached, then loads it through the same path:
 
@@ -388,6 +394,97 @@ println!("{markdown}");
 
 The layout-box code shipped in the model repository (`ocria_grounding`) is not ported, and neither is the benchmark provider's scoring clean-up, which drops image markers, diagrams and page furniture.
 
+### LightOnOCR-3
+
+LightOnOCR-3 reads whole pages without an external layout detector. Name the checkpoint explicitly with `LightOnOcr3Variant`: the 0.8B and 4B (`lightonai/LightOnOCR-3-0.8B`, `lightonai/LightOnOCR-3-4B`) are `Qwen3_5ForConditionalGeneration` checkpoints and run on the Qwen3.5 engine shared with Xiaomi-OCR-0 and OCRia-1, while the 1B (`lightonai/LightOnOCR-3-1B`) keeps the LightOnOCR-2 architecture, a Pixtral vision encoder with a Qwen3 decoder. Every variant has two prompt modes. Transcription (the image alone) returns the page as Markdown. Grounding (the `grounding` prompt) prefixes each block with `![label](x1,y1,x2,y2)`, a layout label and a box normalized to 0–1000, describes images in a sentence, and turns charts into HTML data tables.
+
+```rust
+use oar_ocr_vl::lighton_ocr::{LightOnOcr3Mode, LightOnOcr3ParseOptions, LightOnOcr3Variant};
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{LightOnOcr3, PageParser};
+
+let model = LightOnOcr3::from_dir(
+    "lightonai/LightOnOCR-3-1B",
+    LightOnOcr3Variant::V1B,
+    parse_device("cuda:0")?,
+)?;
+let options = LightOnOcr3ParseOptions::default().with_mode(LightOnOcr3Mode::Grounding);
+let page = model.parse_page(&load_image("page.png")?, &options)?;
+for block in &page.blocks {
+    println!("{} {:?}", block.block_type, block.bbox);
+}
+println!("{}", page.markdown.unwrap_or_default());
+```
+
+`PageParser` follows the official client. It scales the page down to the variant's training size with Lanczos (a 2048-pixel longest edge for the 0.8B and 4B, 1540 for the 1B), decodes greedily up to 4,096 tokens, and repairs escaped math dollars (`\$x\$` becomes `$x$`) with a port of the client's `fix_escaped_dollars`. In grounding mode each marker becomes a page block with the label the model wrote and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). A `+` after a label marks a block that continues the previous one, such as a paragraph flowing into the next column; the page Markdown appends it to that paragraph, as the client's `to_markdown` does. `parse_grounding` and `grounding_markdown` apply the same parsing to raw output, and `raw_output` keeps the text as generated. `AnyPageParser` and `oar parse` use transcription mode.
+
+Images go through the processors Transformers uses by default. The Qwen3.5 checkpoints resize with torchvision's bicubic filter to a 32-pixel-aligned area within their advertised bounds. The 1B's Pixtral processor rounds each side up to whole 14-pixel patches. The model card samples at temperature 0.2; decoding here is greedy.
+
+### Infinity-Parser2-Flash
+
+Infinity-Parser2-Flash (`infly/Infinity-Parser2-Flash`) reads whole pages without an external layout detector. It is a `Qwen3_5ForConditionalGeneration` checkpoint and runs on the Qwen3.5 engine shared with Xiaomi-OCR-0, OCRia-1 and LightOnOCR-3. It answers the two prompts of the official `infinity_parser2` package, selected with `InfinityParser2Task`. doc2json, the default, lists the page's layout elements in reading order as JSON records with a box normalized to 0–1000, one of 13 categories (`header`, `title`, `text`, `figure`, `table`, `formula`, the caption and footnote kinds, `footer`), and the element text: Markdown for text, HTML for tables, LaTeX for formulas, and nothing for figures. doc2md writes the page as Markdown directly.
+
+```rust
+use oar_ocr_vl::infinity_parser2::InfinityParser2ParseOptions;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{InfinityParser2, PageParser};
+
+let model = InfinityParser2::from_dir("infly/Infinity-Parser2-Flash", parse_device("cuda:0")?)?;
+let page = model.parse_page(&load_image("page.png")?, &InfinityParser2ParseOptions::default())?;
+for block in &page.blocks {
+    println!("{} {:?}", block.block_type, block.bbox);
+}
+println!("{}", page.markdown.unwrap_or_default());
+```
+
+`PageParser` follows the package's Transformers backend. The page is resized with Pillow's bicubic filter to 32-pixel multiples within 2,048 to 16,777,216 pixels, as `qwen_vl_utils` does, so pages keep about their own size; `with_max_pixels` lowers the cap for large scans. Decoding is greedy up to 32,768 tokens, like the package. A doc2json answer then goes through the package's post-processing: the `json` code fence is removed, an answer cut off mid-element keeps its complete elements, and every element becomes a page block with its category and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). The Markdown joins the element texts with blank lines and leaves out headers, footers and page footnotes. An answer that is not a JSON array becomes the Markdown as is, with a diagnostic, as in the package. doc2md answers lose their `markdown` code fence. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the text as generated.
+
+### Typhoon OCR V2
+
+Typhoon OCR V2 reads Thai and English pages without an external layout detector. `typhoon-ai/typhoon-ocr2-0.8b` is a fine-tune of OvisOCR2 and `typhoon-ai/typhoon-ocr2-2b` a fine-tune of Infinity-Parser2-Flash; both are `Qwen3_5ForConditionalGeneration` checkpoints on the shared Qwen3.5 engine, and `TyphoonOcr2::from_dir` loads either. Full-page parsing, the default `TyphoonOcr2Task::Parse`, uses Infinity-Parser2's doc2json prompt and lists the page's layout elements in reading order with a category, a box and the text (Markdown, HTML tables, LaTeX formulas). The 2B model also extracts key information as JSON (`ExtractAll`, or `ExtractFields` with named fields) and answers questions about a page (`Ask`), with the official package's prompts.
+
+```rust
+use oar_ocr_vl::typhoon_ocr::TyphoonOcr2ParseOptions;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{PageParser, TyphoonOcr2};
+
+let model = TyphoonOcr2::from_dir("typhoon-ai/typhoon-ocr2-2b", parse_device("cuda:0")?)?;
+let page = model.parse_page(&load_image("page.png")?, &TyphoonOcr2ParseOptions::default())?;
+for block in &page.blocks {
+    println!("{} {:?}", block.block_type, block.bbox);
+}
+println!("{}", page.markdown.unwrap_or_default());
+```
+
+`PageParser` follows the official `typhoon-ocr2` package and the model card's Transformers recipe. A page whose long side is under 1,600 pixels is first enlarged to it with Pillow's Lanczos filter, which the model card calls required (`with_upscale_min_long(None)` turns it off). The Transformers processor then resizes the page with torchvision's bicubic filter to 32-pixel multiples within 2,048 to 16,777,216 pixels; the model was trained up to 4 megapixels, and the card reports more accurate text at the larger cap. Decoding is greedy up to 16,384 tokens. The answer goes through a port of the package's `output.py`: text after the JSON is ignored, an answer cut off mid-element keeps its complete elements, and every element becomes a page block with its category and its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels). The Markdown joins the element texts with blank lines and leaves out headers, footers and page footnotes unless `with_keep_header_footer(true)`. When no element can be recovered, the Markdown is empty and a diagnostic says why, as in the package. Extraction answers become the Markdown as JSON text, and question answers as plain text. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the text as generated.
+
+The weights are Apache-2.0 and also subject to the [OpenTyphoon Terms and Conditions](https://opentyphoon.ai/tac), which among other things forbid using the output to train or fine-tune models.
+
+### Chandra OCR 2
+
+Chandra OCR 2 (`datalab-to/chandra-ocr-2`) reads whole pages without an external layout detector. It is a `Qwen3_5ForConditionalGeneration` checkpoint and runs on the shared Qwen3.5 engine. With the default `ChandraOcr2Task::OcrLayout` prompt it writes the page as HTML layout blocks, one `<div>` per block with a `data-label` (19 labels such as `Text`, `Section-Header`, `Table`, `Image` and `Page-Footer`) and a `data-bbox` box on a 0–1000 grid, holding paragraphs, HTML tables, `<math>` formulas, form checkboxes, image descriptions and chart data. `ChandraOcr2Task::Ocr` asks for HTML without blocks.
+
+The weights are under a modified OpenRAIL-M license, the `LICENSE` file that the auto-download fetches with them. Free use is limited to research, personal use, and organizations under $2M in revenue and under $2M in funding; organizations whose products compete with Datalab may not use it. Its use restrictions, share-alike and attribution terms also apply to the output. Broader licenses are offered at https://www.datalab.to/pricing.
+
+```rust
+use oar_ocr_vl::chandra_ocr::ChandraOcr2ParseOptions;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{ChandraOcr2, PageParser};
+
+let model = ChandraOcr2::from_dir("datalab-to/chandra-ocr-2", parse_device("cuda:0")?)?;
+let page = model.parse_page(&load_image("page.png")?, &ChandraOcr2ParseOptions::default())?;
+for block in &page.blocks {
+    println!("{} {:?}", block.block_type, block.bbox);
+}
+println!("{}", page.markdown.unwrap_or_default());
+```
+
+`PageParser` follows the official `chandra` package's Transformers backend. A page whose short side is under 1,536 pixels is first enlarged to it with Pillow's Lanczos filter, as the package does for image files (`with_min_image_dim(None)` keeps the page, as the package does for PDF pages, which it renders at 192 DPI). The page is then fitted with Lanczos to a 28-pixel grid within 1792×28 to 3072×2048 pixels, and the Transformers processor resizes it to the 32-pixel grid with torchvision's bicubic filter. Decoding is greedy up to 12,384 tokens; the package's vLLM backend instead retries pages that repeat themselves with sampling, which is not reproduced. The answer goes through ports of the package's `chandra/output.py` and of the `markdownify` converter it uses. Each top-level block becomes a page block with its label, its box normalized to `[0, 1]` (`PageDocument::to_json` gives pixels) and its inner HTML. Blank-page blocks are dropped, and a block without a readable box covers the whole page. The Markdown leaves out page headers and footers unless `with_include_headers_footers(true)`, keeps tables as HTML, writes math as `$...$` and `$$...$$`, and references image and figure blocks as `![description](<md5>_<n>_img.webp)`, the names the package gives its crops of those blocks; `with_include_images(false)` drops them. `parse_output` applies the same post-processing to raw output, and `raw_output` keeps the HTML as generated.
+
 ### Youtu-Parsing-Omni
 
 Youtu-Parsing-Omni parses document images directly with its shared omni encoder and MLA decoder, using the official document prompt and greedy decoding. `PageParser` returns layout blocks in reading order and Markdown with LaTeX formulas and HTML tables; `raw_output` retains the native OmniSchema JSON, including special box-coordinate and table tokens. Input preprocessing preserves aspect ratio and pads the right and bottom edges; block coordinates are mapped from the padded canvas back to the input image. Audio and video inputs are outside this image-based API.
@@ -580,6 +677,27 @@ TeleOCR's region adapter uses the pipeline's newline-prefixed prompts, including
 
 Formula output uses the model-card unwrap/rewrap helper, while the official pipeline applies its seven-step LaTeX repair chain. `AnyPageParser` uses PP-DocLayout for regions, while the official pipeline asks TeleOCR for its own layout pass.
 
+### VenusOCR 2.0
+
+VenusOCR 2.0 pairs a SigLIP NaViT vision tower, shared with PaddleOCR-VL, with a Qwen3 decoder. It reads one cropped region per prompt (`Text Recognition:`, `Formula Recognition:` or `Table Recognition:`) and decodes greedily, as the checkpoint's Transformers script does. Images are resized with the checkpoint processor's torchvision bicubic filter.
+
+```rust
+use oar_ocr_vl::utils::convert_otsl_to_html;
+use oar_ocr_vl::utils::image::load_image;
+use oar_ocr_vl::utils::parse_device;
+use oar_ocr_vl::{VenusOcr, VenusOcrTask};
+
+let model = VenusOcr::from_dir_with_ptp2("flow3rdown/VenusOCR", parse_device("cuda:0")?)?;
+let otsl = model
+    .generate(&[load_image("table.png")?], &[VenusOcrTask::Table], 2048)?
+    .remove(0)?;
+println!("{}", convert_otsl_to_html(&otsl));
+```
+
+`from_dir_with_ptp2` loads the checkpoint's PTPv2 draft from `ptp2/` (`from_dirs` takes it from elsewhere). Each step, the draft reads four target layers' hidden states and proposes five tokens from the last verified token and four mask tokens. The target verifies them in one pass and keeps the longest greedy-matching prefix, so the output is token-for-token the plain greedy output. Images then decode one at a time; without the draft, prompts of equal length decode as a batch.
+
+`AnyPageParser` and `oar parse` pair VenusOCR with PP-DocLayoutV3 and follow the VenusOCR SDK, which keeps the PaddleX 3.6 PaddleOCR-VL pipeline: regions are resized within 112,896 to 1,003,520 pixels, tables convert from OTSL to HTML, and charts and seals are kept as images rather than recognized. Markdown follows the SDK's defaults: plain HTML tables, with page numbers, headers and footers kept. Three things differ from the SDK. Layout post-processing follows PaddleX, the SDK's `paddlex` layout backend, so region polygons can differ by a pixel from its default Transformers backend. The SDK sends crops to its vLLM server as JPEG, while regions here are passed as decoded pixels. Image regions are not written out as files and linked from the Markdown.
+
 ### jina-ocr-v1
 
 jina-ocr-v1 performs end-to-end page-to-Markdown parsing on a DeepSeek-OCR backbone: a SAM ViT-B + CLIP-L DeepEncoder produces visual tokens for a padded 1024px global view plus up to nine 640px dynamic tiles, and a 12-layer DeepSeek-V2 MoE decoder (64 routed + 2 shared experts, top-6, ~570M active parameters) generates greedily under the official sliding-window no-repeat-ngram guard.
@@ -630,7 +748,7 @@ The `oar-ocr-vl` crate includes several examples demonstrating its capabilities.
 
 ### DocParser
 
-This example combines layout detection with a VLM for recognition. It supports PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, and jina-ocr-v1.
+This example combines layout detection with a VLM for recognition. It supports PaddleOCR-VL, PaddleOCR-VL-1.5, PaddleOCR-VL-1.6, GLM-OCR, TeleOCR, jina-ocr-v1, WeVisDoc, and VenusOCR.
 
 ```bash
 cargo run --release -p oar-ocr-vl --features cuda --example doc_parser -- \
@@ -694,6 +812,18 @@ Page parsing uses the loaded version's official document prompt when `HunyuanOcr
 
 Page Markdown keeps the model's task formatting after repetition cleanup, while the official document benchmark also applies `normalize_doc_parse_markdown` for OmniDocBench. Generation stops at EOS or the token budget and then cleans repeated suffixes, while the official streaming clients also stop repeated tails during decoding.
 
+### Nemotron Parse with DFlash2
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example nemotron_parse -- \
+    --model-dir nvidia/Nemotron-3.5-Parse \
+    --dflash-dir nvidia/Nemotron-3.5-Parse/dflash2 \
+    --device cuda \
+    document.jpg
+```
+
+Nemotron-3.5-Parse ships an 89M-parameter DFlash2 draft in its `dflash2/` subdirectory, and checkpoints derived from it, such as OpenThai2.2-OCR-Markdown, carry their own. Each step the draft proposes 32 tokens from three intermediate target layers, and the target checks them in one pass with the same repetition penalty as ordinary decoding. Only proposals that match the target's own greedy choice are kept, so the output is the same as without the draft. Omit `--dflash-dir` for ordinary autoregressive decoding. Library callers use `NemotronParse::from_dirs(model_dir, dflash_dir, device)`, or `NemotronParse::from_dir_with_dflash(model_dir, device)` when the draft is in `dflash2/`.
+
 ### GLM-OCR Direct Inference
 
 Generation uses the SDK's repetition penalty of 1.1 over prompt and generated tokens, including MTP verification; `with_repetition_penalty(1.0)` gives plain greedy decoding. Region crops get the SDK's preliminary smart resize. Repetition cleanup starts at 2048 characters and leaves complete HTML tables alone, and formulas keep their line breaks.
@@ -734,6 +864,50 @@ cargo run --release -p oar-ocr-vl --features cuda --example xiaomi_ocr -- \
     --model-dir SeerRay-Lab/Xiaomi-OCR-0 \
     --device cuda:0 \
     document-1.jpg document-2.jpg
+```
+
+### LightOnOCR-3 Page OCR
+
+Pick the checkpoint with `--variant 0.8b`, `1b`, or `4b`. `--mode grounding` prints each block's label and pixel box before the page Markdown, and `--raw` prints the output as generated.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example lighton_ocr -- \
+    --variant 4b --model-dir lightonai/LightOnOCR-3-4B \
+    --device cuda:0 --mode grounding \
+    page.png
+```
+
+### Infinity-Parser2-Flash Page Parsing
+
+The default doc2json prompt prints each layout element's category and pixel box before the page Markdown; `--task doc2md` asks for Markdown directly, and `--raw` prints the output as generated.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example infinity_parser2 -- \
+    --model-dir infly/Infinity-Parser2-Flash \
+    --device cuda:0 \
+    page.png
+```
+
+### Typhoon OCR V2 Page Parsing
+
+The default prints each layout element's category and pixel box before the page Markdown. `--extract` asks for key information as JSON (`--fields` names the fields), `--question` asks about the page, and `--raw` prints the output as generated.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example typhoon_ocr -- \
+    --model-dir typhoon-ai/typhoon-ocr2-2b \
+    --device cuda:0 \
+    page.png
+```
+
+### Chandra OCR 2 Page OCR
+
+The default layout prompt prints each block's label and pixel box before the page Markdown; `--task ocr` asks for HTML without blocks, `--include-headers-footers` keeps page headers and footers, and `--raw` prints the HTML as generated. The weights' modified OpenRAIL-M license limits who may use them; see the [Chandra OCR 2 guide](#chandra-ocr-2).
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example chandra_ocr -- \
+    --model-dir datalab-to/chandra-ocr-2 \
+    --device cuda:0 \
+    page.png
 ```
 
 ### Unlimited-OCR-2 Multi-Page Parsing
@@ -801,6 +975,18 @@ cargo run --release -p oar-ocr-vl --features cuda --example mineru_diffusion -- 
     --model-dir opendatalab/MinerU-Diffusion-V1-0320-2.5B \
     --device cuda:0 \
     document.jpg
+```
+
+### VenusOCR Direct Inference
+
+Recognize cropped regions with `--task text`, `formula`, or `table`; `--ptp2` enables speculative decoding and `--raw` prints table OTSL as generated. `--layout-dir` parses full pages to Markdown with PP-DocLayoutV3 regions instead.
+
+```bash
+cargo run --release -p oar-ocr-vl --features cuda --example venusocr -- \
+    --model-dir flow3rdown/VenusOCR \
+    --device cuda:0 \
+    --task table --ptp2 \
+    table.png
 ```
 
 ### TeleOCR Direct Inference

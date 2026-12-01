@@ -223,27 +223,60 @@ pub fn pil_resample_to_filter_type(resample: u32) -> Option<FilterType> {
 const PIL_RESAMPLE_PRECISION_BITS: u32 = 22;
 
 /// A Pillow resampling filter: kernel support (in source pixels at unit
-/// scale) and the kernel itself.
+/// scale), the kernel itself, and how its weights are quantized.
 #[derive(Clone, Copy)]
 struct PilFilter {
     support: f64,
     kernel: fn(f64) -> f64,
+    /// Pick the weight precision per axis the way torch's uint8 antialiased
+    /// resize does, instead of Pillow's fixed precision.
+    torch_precision: bool,
 }
 
 const PIL_BICUBIC: PilFilter = PilFilter {
     support: 2.0,
     kernel: pil_bicubic_kernel,
+    torch_precision: false,
 };
 
 const PIL_BILINEAR: PilFilter = PilFilter {
     support: 1.0,
     kernel: |t| (1.0 - t.abs()).max(0.0),
+    torch_precision: false,
+};
+
+const PIL_BOX: PilFilter = PilFilter {
+    support: 0.5,
+    kernel: |t| if t > -0.5 && t <= 0.5 { 1.0 } else { 0.0 },
+    torch_precision: false,
 };
 
 const PIL_LANCZOS: PilFilter = PilFilter {
     support: 3.0,
     kernel: pil_lanczos_kernel,
+    torch_precision: false,
 };
+
+/// torch's uint8 antialiased bicubic (`_upsample_bicubic2d_aa`), which torchvision's `resize` runs for uint8 CPU
+/// tensors: Pillow's separable passes with int16 weights whose precision each axis derives from its largest weight.
+const TORCH_BICUBIC_AA: PilFilter = PilFilter {
+    support: 2.0,
+    kernel: torch_bicubic_aa_kernel,
+    torch_precision: true,
+};
+
+/// torch's `aa_filter` for bicubic: Keys a = -0.5 in `cubic_convolution1/2` form.
+fn torch_bicubic_aa_kernel(t: f64) -> f64 {
+    const A: f64 = -0.5;
+    let t = t.abs();
+    if t < 1.0 {
+        ((A + 2.0) * t - (A + 3.0)) * t * t + 1.0
+    } else if t < 2.0 {
+        ((A * t - 5.0 * A) * t + 8.0 * A) * t - 4.0 * A
+    } else {
+        0.0
+    }
+}
 
 /// PIL's `bicubic` filter kernel: Keys a = -0.5 with support 2.
 fn pil_bicubic_kernel(t: f64) -> f64 {
@@ -282,6 +315,8 @@ struct PilResampleAxis {
     bases: Vec<usize>,
     /// Quantized weights for output sample `i` (PIL's clamped window).
     weights: Vec<Vec<i32>>,
+    /// Fractional bits of `weights`.
+    precision: u32,
 }
 
 impl PilResampleAxis {
@@ -296,18 +331,8 @@ impl PilResampleAxis {
         let support = filter.support * filterscale;
         let ksize = (support.ceil() as usize) * 2 + 1;
         let ss = 1.0 / filterscale;
-        let quantize = |weight: f64| -> i32 {
-            let scaled = weight * (1u64 << PIL_RESAMPLE_PRECISION_BITS) as f64;
-            // C `(int)(value ± 0.5)` truncates toward zero.
-            let rounded = if scaled >= 0.0 {
-                scaled + 0.5
-            } else {
-                scaled - 0.5
-            };
-            rounded as i64 as i32
-        };
         let mut bases = Vec::with_capacity(out_dim as usize);
-        let mut weights = Vec::with_capacity(out_dim as usize);
+        let mut rows = Vec::with_capacity(out_dim as usize);
         for index in 0..out_dim as i64 {
             let center = (index as f64 + 0.5) * scale;
             let xmin = ((center - support + 0.5).trunc() as i64).max(0) as usize;
@@ -325,18 +350,48 @@ impl PilResampleAxis {
                 }
             }
             bases.push(xmin);
-            weights.push(row.iter().map(|w| quantize(*w)).collect());
+            rows.push(row);
         }
-        Self { bases, weights }
+        let precision = if filter.torch_precision {
+            // `compute_index_ranges_int16_weights`: the most bits keeping the largest weight within int16.
+            let max = rows.iter().flatten().fold(0f64, |max, &w| max.max(w));
+            (0..22)
+                .find(|bits| (0.5 + max * f64::from(1u32 << (bits + 1))) as i64 >= 1 << 15)
+                .unwrap_or(22)
+        } else {
+            PIL_RESAMPLE_PRECISION_BITS
+        };
+        let quantize = |weight: f64| -> i32 {
+            let scaled = weight * (1u64 << precision) as f64;
+            // C `(int)(value ± 0.5)` truncates toward zero.
+            let rounded = if scaled >= 0.0 {
+                scaled + 0.5
+            } else {
+                scaled - 0.5
+            };
+            rounded as i64 as i32
+        };
+        let weights = rows
+            .iter()
+            .map(|row| row.iter().map(|&w| quantize(w)).collect())
+            .collect();
+        Self {
+            bases,
+            weights,
+            precision,
+        }
     }
 }
 
-/// Shift a fixed-point accumulator back to 8 bits with PIL's rounding bias
-/// and clamp, mirroring `clip8`.
-fn pil_fixed_to_u8(value: i64) -> u8 {
-    let rounded =
-        (value + (1i64 << (PIL_RESAMPLE_PRECISION_BITS - 1))) >> PIL_RESAMPLE_PRECISION_BITS;
-    rounded.clamp(0, 255) as u8
+/// Shift a fixed-point accumulator with `precision` fractional bits back to 8
+/// bits with PIL's rounding bias and clamp, mirroring `clip8`.
+fn pil_fixed_to_u8(value: i64, precision: u32) -> u8 {
+    let bias = if precision == 0 {
+        0
+    } else {
+        1i64 << (precision - 1)
+    };
+    ((value + bias) >> precision).clamp(0, 255) as u8
 }
 
 /// Resize using the Pillow implementation of the Qwen-VL resampling filter.
@@ -360,8 +415,9 @@ pub fn qwen_vl_resize(
 }
 
 /// PIL-exact bicubic resize of an RGB image, reproducing Pillow's
-/// `Resample.c` 8-bit pipeline: horizontal pass first with the fixed-point
-/// coefficients and a rounded uint8 intermediate, then the vertical pass.
+/// `Resample.c` 8-bit pipeline: two passes with the fixed-point coefficients
+/// and a rounded uint8 intermediate, horizontal first unless the height
+/// shrinks by more than twice as many pixels as the width (Pillow 13).
 /// The `image` crate's `CatmullRom` is a close but different kernel
 /// discipline — it differs from PIL's output by up to ~24/255 at sharp
 /// edges, enough to shift vision-model logits — while this variant matches
@@ -455,6 +511,68 @@ fn cv2_cubic_taps(input: u32, output: u32) -> Vec<Cv2CubicTap> {
         .collect()
 }
 
+/// Normalization constants of Transformers' fast (torchvision) image processors, read from an
+/// `image_processor` JSON object: `image_mean` and `image_std` divided by `rescale_factor` the way
+/// `torch.tensor(values) * (1.0 / rescale_factor)` computes them, an `f32` product of the `f32`
+/// values and the `f64` quotient rounded to `f32`. The processor then normalizes the raw
+/// `0..=255` values as `(x - mean) / std` in `f32`. The values are read as `f64` from the JSON
+/// because an `f32` rescale factor no longer divides 1 into exactly 255.
+pub(crate) fn torchvision_normalization(
+    processor: &serde_json::Value,
+    model: &str,
+) -> Result<([f32; 3], [f32; 3]), Error> {
+    let triple = |key: &str| -> Result<[f64; 3], Error> {
+        processor[key]
+            .as_array()
+            .and_then(|values| {
+                let values: Option<Vec<f64>> = values.iter().map(|v| v.as_f64()).collect();
+                <[f64; 3]>::try_from(values?).ok()
+            })
+            .filter(|values| values.iter().all(|v| v.is_finite()))
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "{model}: the image processor needs three finite {key} values"
+                ))
+            })
+    };
+    let (mean, std) = (triple("image_mean")?, triple("image_std")?);
+    if std.contains(&0.0) {
+        return Err(Error::config(format!(
+            "{model}: image_std must be non-zero, got {std:?}"
+        )));
+    }
+    let rescale_factor = match &processor["rescale_factor"] {
+        serde_json::Value::Null => 1.0 / 255.0,
+        value => value
+            .as_f64()
+            .filter(|factor| factor.is_finite() && *factor > 0.0)
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "{model}: rescale_factor must be a positive number, got {value}"
+                ))
+            })?,
+    };
+    Ok(fused_normalization(mean, std, rescale_factor))
+}
+
+fn fused_normalization(mean: [f64; 3], std: [f64; 3], rescale_factor: f64) -> ([f32; 3], [f32; 3]) {
+    let inverse = (1.0 / rescale_factor) as f32;
+    (
+        mean.map(|value| value as f32 * inverse),
+        std.map(|value| value as f32 * inverse),
+    )
+}
+
+/// Bicubic resize matching torchvision's `resize(..., BICUBIC, antialias=True)` on a uint8 CPU tensor, which
+/// Transformers' torchvision image processors run. It differs from [`pil_bicubic_resize`] by at most a few levels.
+pub(crate) fn torch_bicubic_aa_resize(
+    image: &RgbImage,
+    width: u32,
+    height: u32,
+) -> Result<RgbImage, Error> {
+    pil_resize(image, width, height, TORCH_BICUBIC_AA)
+}
+
 /// Pillow-exact bilinear RGB resize, including the rounded uint8 intermediate.
 pub(crate) fn pil_bilinear_resize(
     image: &RgbImage,
@@ -462,6 +580,11 @@ pub(crate) fn pil_bilinear_resize(
     height: u32,
 ) -> Result<RgbImage, Error> {
     pil_resize(image, width, height, PIL_BILINEAR)
+}
+
+/// Pillow-exact `Image.BOX` RGB resize.
+pub(crate) fn pil_box_resize(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage, Error> {
+    pil_resize(image, width, height, PIL_BOX)
 }
 
 /// PIL-exact `Image.LANCZOS` resize of an RGB image; see
@@ -528,75 +651,103 @@ fn pil_resize(
     if width == in_w && height == in_h {
         return Ok(image.clone());
     }
-    // Horizontal pass into a rounded uint8 intermediate, like PIL.
-    let mid = if width != in_w {
-        let axis = PilResampleAxis::new(in_w, width, filter);
-        let src = image.as_raw();
-        let src_stride = in_w as usize * 3;
-        let out_stride = width as usize * 3;
-        let mut buffer = vec![0u8; out_stride * in_h as usize];
-        buffer
-            .par_chunks_exact_mut(out_stride)
-            .enumerate()
-            .for_each(|(y, out_row)| {
-                let src_row = &src[y * src_stride..(y + 1) * src_stride];
-                for x in 0..width as usize {
-                    let base = axis.bases[x];
-                    let weights = &axis.weights[x];
-                    let mut acc = [0i64; 3];
-                    for (tap, weight) in weights.iter().enumerate() {
-                        let weight = *weight as i64;
-                        let pixel = &src_row[(base + tap) * 3..(base + tap) * 3 + 3];
-                        for channel in 0..3 {
-                            acc[channel] += weight * pixel[channel] as i64;
-                        }
-                    }
+    // Two passes with a rounded uint8 intermediate. Pillow (since 13.0) runs the vertical pass
+    // first when the height shrinks by more than twice as many pixels as the width; torch always
+    // starts with the horizontal pass.
+    let shrink_h = i64::from(in_h) - i64::from(height);
+    let shrink_w = i64::from(in_w) - i64::from(width);
+    if !filter.torch_precision && shrink_h > 0 && shrink_h > 2 * shrink_w {
+        let mid = pil_resample_vertical(image, height, filter)?;
+        return if width == in_w {
+            Ok(mid)
+        } else {
+            pil_resample_horizontal(&mid, width, filter)
+        };
+    }
+    if width == in_w {
+        return pil_resample_vertical(image, height, filter);
+    }
+    let mid = pil_resample_horizontal(image, width, filter)?;
+    if height == in_h {
+        Ok(mid)
+    } else {
+        pil_resample_vertical(&mid, height, filter)
+    }
+}
+
+/// One horizontal resampling pass of [`pil_resize`].
+fn pil_resample_horizontal(
+    image: &RgbImage,
+    width: u32,
+    filter: PilFilter,
+) -> Result<RgbImage, Error> {
+    let (in_w, in_h) = image.dimensions();
+    let axis = PilResampleAxis::new(in_w, width, filter);
+    let src = image.as_raw();
+    let src_stride = in_w as usize * 3;
+    let out_stride = width as usize * 3;
+    let mut buffer = vec![0u8; out_stride * in_h as usize];
+    buffer
+        .par_chunks_exact_mut(out_stride)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let src_row = &src[y * src_stride..(y + 1) * src_stride];
+            for x in 0..width as usize {
+                let base = axis.bases[x];
+                let weights = &axis.weights[x];
+                let mut acc = [0i64; 3];
+                for (tap, weight) in weights.iter().enumerate() {
+                    let weight = *weight as i64;
+                    let pixel = &src_row[(base + tap) * 3..(base + tap) * 3 + 3];
                     for channel in 0..3 {
-                        out_row[x * 3 + channel] = pil_fixed_to_u8(acc[channel]);
+                        acc[channel] += weight * pixel[channel] as i64;
                     }
                 }
-            });
-        std::borrow::Cow::Owned(RgbImage::from_raw(width, in_h, buffer).ok_or_else(|| {
-            Error::InvalidInput {
-                message: "pil_resize: intermediate buffer size mismatch".to_string(),
+                for channel in 0..3 {
+                    out_row[x * 3 + channel] = pil_fixed_to_u8(acc[channel], axis.precision);
+                }
             }
-        })?)
-    } else {
-        std::borrow::Cow::Borrowed(image)
-    };
-    // Vertical pass over the intermediate.
-    if height != in_h {
-        let axis = PilResampleAxis::new(in_h, height, filter);
-        let mid_raw = mid.as_raw();
-        let stride = width as usize * 3;
-        let mut buffer = vec![0u8; stride * height as usize];
-        buffer
-            .par_chunks_exact_mut(stride)
-            .enumerate()
-            .for_each_init(
-                || vec![0i64; stride],
-                |acc, (y, out_row)| {
-                    let base = axis.bases[y];
-                    let weights = &axis.weights[y];
-                    acc.fill(0);
-                    for (tap, weight) in weights.iter().enumerate() {
-                        let weight = *weight as i64;
-                        let src_row = &mid_raw[(base + tap) * stride..(base + tap + 1) * stride];
-                        for (accumulator, sample) in acc.iter_mut().zip(src_row) {
-                            *accumulator += weight * *sample as i64;
-                        }
+        });
+    RgbImage::from_raw(width, in_h, buffer).ok_or_else(|| Error::InvalidInput {
+        message: "pil_resize: horizontal pass buffer size mismatch".to_string(),
+    })
+}
+
+/// One vertical resampling pass of [`pil_resize`].
+fn pil_resample_vertical(
+    image: &RgbImage,
+    height: u32,
+    filter: PilFilter,
+) -> Result<RgbImage, Error> {
+    let (width, in_h) = image.dimensions();
+    let axis = PilResampleAxis::new(in_h, height, filter);
+    let src = image.as_raw();
+    let stride = width as usize * 3;
+    let mut buffer = vec![0u8; stride * height as usize];
+    buffer
+        .par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each_init(
+            || vec![0i64; stride],
+            |acc, (y, out_row)| {
+                let base = axis.bases[y];
+                let weights = &axis.weights[y];
+                acc.fill(0);
+                for (tap, weight) in weights.iter().enumerate() {
+                    let weight = *weight as i64;
+                    let src_row = &src[(base + tap) * stride..(base + tap + 1) * stride];
+                    for (accumulator, sample) in acc.iter_mut().zip(src_row) {
+                        *accumulator += weight * *sample as i64;
                     }
-                    for (sample, &accumulator) in out_row.iter_mut().zip(acc.iter()) {
-                        *sample = pil_fixed_to_u8(accumulator);
-                    }
-                },
-            );
-        RgbImage::from_raw(width, height, buffer).ok_or_else(|| Error::InvalidInput {
-            message: "pil_resize: output buffer size mismatch".to_string(),
-        })
-    } else {
-        Ok(mid.into_owned())
-    }
+                }
+                for (sample, &accumulator) in out_row.iter_mut().zip(acc.iter()) {
+                    *sample = pil_fixed_to_u8(accumulator, axis.precision);
+                }
+            },
+        );
+    RgbImage::from_raw(width, height, buffer).ok_or_else(|| Error::InvalidInput {
+        message: "pil_resize: vertical pass buffer size mismatch".to_string(),
+    })
 }
 
 /// Round up a value to the next multiple of a factor.
@@ -833,6 +984,32 @@ pub fn load_image_from_memory(bytes: &[u8]) -> Result<RgbImage, crate::Error> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn torchvision_normalization_matches_torch_rounding() {
+        // `torch.tensor(mean) * (1.0 / 0.00392156862745098)` in Transformers 5.5.4: the CLIP constants
+        // differ from the `f64` products in the last bit, the 0.5 ones are exact.
+        let clip = serde_json::json!({
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "rescale_factor": 0.00392156862745098,
+        });
+        let (mean, std) = torchvision_normalization(&clip, "test").unwrap();
+        assert_eq!(mean, [122.770_94, 116.746_02, 104.093_735]);
+        assert_eq!(std, [68.500_534, 66.632_164, 70.323_16]);
+        let half = serde_json::json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]});
+        assert_eq!(
+            torchvision_normalization(&half, "test").unwrap(),
+            ([127.5; 3], [127.5; 3])
+        );
+        for bad in [
+            serde_json::json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.0, 0.5]}),
+            serde_json::json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "rescale_factor": 0}),
+            serde_json::json!({"image_mean": [0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}),
+        ] {
+            assert!(torchvision_normalization(&bad, "test").is_err(), "{bad}");
+        }
+    }
     use super::*;
 
     #[test]
@@ -932,6 +1109,69 @@ mod tests {
         );
         let identity = pil_bicubic_resize(&src, 12, 9).expect("identity");
         assert_eq!(identity.as_raw(), src.as_raw());
+    }
+
+    /// Pillow 13 runs the vertical pass first when the height shrinks by more than twice as many
+    /// pixels as the width (6x9 -> 7x3 here); the golden is Pillow 13.0.0
+    /// `Image.resize((7, 3), Image.BICUBIC)`, which a horizontal-first resize misses by one level
+    /// at several pixels.
+    #[test]
+    fn pil_resize_runs_a_dominant_vertical_shrink_first() {
+        let src: Vec<u8> = (0..9u32)
+            .flat_map(|y| {
+                (0..6u32).flat_map(move |x| {
+                    [
+                        (x * 37 + y * 11) % 256,
+                        (x * x * 13 + y * 29) % 256,
+                        ((x ^ y) * 41) % 256,
+                    ]
+                    .map(|v| v as u8)
+                })
+            })
+            .collect();
+        let src = RgbImage::from_raw(6, 9, src).expect("source buffer");
+        let expected = [
+            11, 31, 44, 40, 39, 49, 73, 65, 64, 105, 124, 61, 136, 162, 108, 169, 138, 191, 198,
+            98, 152, 43, 116, 171, 72, 124, 149, 105, 162, 121, 137, 169, 101, 168, 112, 73, 202,
+            80, 49, 236, 195, 88, 75, 201, 119, 104, 214, 139, 137, 202, 157, 169, 108, 188, 207,
+            77, 184, 203, 151, 117, 93, 104, 61,
+        ];
+        assert_eq!(
+            pil_bicubic_resize(&src, 7, 3).unwrap().as_raw(),
+            &expected[..]
+        );
+    }
+
+    /// torchvision 0.28 `resize(..., BICUBIC, antialias=True)` of a uint8 7x6 pattern: a downscale to 4x3 and a
+    /// mixed resize to 5x9, where Pillow's fixed-precision weights round differently.
+    #[test]
+    fn torch_bicubic_aa_resize_matches_torchvision() {
+        let src: Vec<u8> = (0..42u32)
+            .flat_map(|i| (0..3u32).map(move |c| ((i * 37 + c * 91) % 256) as u8))
+            .collect();
+        let src = RgbImage::from_raw(7, 6, src).expect("source buffer");
+        let down = [
+            17, 108, 201, 79, 176, 48, 147, 195, 67, 209, 42, 135, 23, 114, 207, 85, 182, 54, 153,
+            201, 73, 215, 48, 141, 28, 119, 212, 90, 187, 59, 158, 206, 78, 220, 53, 146,
+        ];
+        assert_eq!(
+            torch_bicubic_aa_resize(&src, 4, 3).unwrap().as_raw(),
+            &down[..]
+        );
+        let mixed = [
+            9, 100, 205, 58, 149, 94, 111, 215, 24, 164, 145, 90, 213, 34, 139, 10, 101, 206, 59,
+            150, 95, 112, 216, 25, 165, 146, 91, 214, 35, 140, 12, 103, 208, 61, 152, 97, 114, 218,
+            27, 167, 148, 93, 216, 37, 142, 15, 106, 211, 64, 155, 100, 117, 221, 30, 170, 151, 96,
+            219, 40, 145, 17, 108, 213, 66, 157, 102, 119, 223, 32, 172, 153, 98, 221, 42, 147, 18,
+            109, 214, 67, 158, 103, 120, 224, 33, 173, 154, 99, 222, 43, 148, 21, 112, 217, 70,
+            161, 106, 123, 227, 36, 176, 157, 102, 225, 46, 151, 23, 114, 219, 72, 163, 108, 125,
+            229, 38, 178, 159, 104, 227, 48, 153, 24, 115, 220, 73, 164, 109, 126, 230, 39, 179,
+            160, 105, 228, 49, 154,
+        ];
+        assert_eq!(
+            torch_bicubic_aa_resize(&src, 5, 9).unwrap().as_raw(),
+            &mixed[..]
+        );
     }
 
     /// PaddleOCR-VL's spotting upscale: Pillow 12.1.0
