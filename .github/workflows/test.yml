@@ -74,7 +74,7 @@ jobs:
             vl_feature_check: ""
           # Pinned: macos-latest drifts between images, breaking cached
           # ort-sys linker paths (see #145).
-          - os: macos-26
+          - os: macos-15
             vl_feature_check: "--features metal"
           - os: windows-latest
             vl_feature_check: ""
