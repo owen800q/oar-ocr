@@ -33,6 +33,7 @@ jobs:
 
           # macOS Apple Silicon
           - target: aarch64-apple-darwin
+            # macos-15 matches test.yml; macos-26 runners often queue past the 15 min limit.
             os: macos-15
             pdfium_name: pdfium-mac-arm64
             lib_name: libpdfium.dylib
