@@ -16,7 +16,6 @@
 //! dynamic spatial dimensions, a default size must be provided.
 
 use crate::core::OCRError;
-use crate::core::config::InputShape;
 use crate::core::inference::{OrtInfer, TensorInput};
 use crate::processors::NormalizeImage;
 use image::{DynamicImage, RgbImage};
@@ -40,23 +39,28 @@ pub struct SLANetModel {
     inference: OrtInfer,
     /// Image normalizer for preprocessing
     normalizer: NormalizeImage,
-    /// Input shape parsed from ONNX model
-    input_shape: InputShape,
+    /// Fixed spatial input size `(height, width)` when the ONNX model expects
+    /// padded square inputs, or `None` when spatial dimensions are dynamic.
+    fixed_input_size: Option<(u32, u32)>,
 }
 
 impl SLANetModel {
     /// Creates a new SLANet model.
-    pub fn new(inference: OrtInfer, normalizer: NormalizeImage, input_shape: InputShape) -> Self {
+    pub fn new(
+        inference: OrtInfer,
+        normalizer: NormalizeImage,
+        fixed_input_size: Option<(u32, u32)>,
+    ) -> Self {
         Self {
             inference,
             normalizer,
-            input_shape,
+            fixed_input_size,
         }
     }
 
-    /// Returns the input shape of this model.
-    pub fn input_shape(&self) -> &InputShape {
-        &self.input_shape
+    /// Returns the fixed spatial input size `(height, width)`, if any.
+    pub fn fixed_input_size(&self) -> Option<(u32, u32)> {
+        self.fixed_input_size
     }
 
     /// Preprocesses images for table structure recognition.
@@ -73,12 +77,19 @@ impl SLANetModel {
         &self,
         images: Vec<RgbImage>,
     ) -> Result<(ndarray::Array4<f32>, Vec<[f32; 6]>), OCRError> {
+        self.preprocess_refs(&images.iter().collect::<Vec<_>>())
+    }
+
+    fn preprocess_refs(
+        &self,
+        images: &[&RgbImage],
+    ) -> Result<(ndarray::Array4<f32>, Vec<[f32; 6]>), OCRError> {
         let mut shape_info_list = Vec::with_capacity(images.len());
-        let mut processed_tensors = Vec::with_capacity(images.len());
+        let mut batch: Option<ndarray::Array4<f32>> = None;
 
         // Determine preprocessing strategy based on input shape
-        let needs_padding = self.input_shape.has_fixed_spatial();
-        let (target_h, target_w) = self.input_shape.spatial_size_or(488, 488);
+        let needs_padding = self.fixed_input_size.is_some();
+        let (target_h, target_w) = self.fixed_input_size.unwrap_or((488, 488));
         let target_size = target_h.max(target_w) as f32;
 
         tracing::debug!(
@@ -87,7 +98,7 @@ impl SLANetModel {
             target_size
         );
 
-        for img in images {
+        for (i, &img) in images.iter().enumerate() {
             let (orig_h, orig_w) = (img.height() as f32, img.width() as f32);
 
             // ResizeByLong - keep aspect ratio, longest side = target_size
@@ -106,7 +117,7 @@ impl SLANetModel {
             );
 
             let resized = image::imageops::resize(
-                &img,
+                img,
                 resized_w,
                 resized_h,
                 image::imageops::FilterType::Triangle,
@@ -118,54 +129,40 @@ impl SLANetModel {
                 .normalizer
                 .normalize_to(DynamicImage::ImageRgb8(resized))?;
 
-            let (tensor, pad_h, pad_w) = if needs_padding {
-                let target_size_u32 = target_size as usize;
-                let mut padded =
-                    ndarray::Array4::<f32>::zeros((1, 3, target_size_u32, target_size_u32));
-                padded
-                    .slice_mut(s![0, .., 0..(resized_h as usize), 0..(resized_w as usize)])
-                    .assign(&normalized.slice(s![0, .., .., ..]));
-
-                let pad_h = target_size - (resized_h as f32);
-                let pad_w = target_size - (resized_w as f32);
-                (padded, pad_h, pad_w)
+            let (h, w) = (resized_h as usize, resized_w as usize);
+            let (height, width) = if needs_padding {
+                (target_size as usize, target_size as usize)
             } else {
-                (normalized, 0.0, 0.0)
+                (h, w)
             };
-
-            // Store shape information for bbox denormalization
-            // [orig_h, orig_w, scale, pad_h, pad_w, target_size]
-            // For non-padded case, target_size represents max_len used for ResizeByLong
-            shape_info_list.push([orig_h, orig_w, scale, pad_h, pad_w, target_size]);
-
-            processed_tensors.push(tensor);
-        }
-
-        // Concatenate per-image tensors into a batch tensor.
-        let batch_tensor = if processed_tensors.is_empty() {
-            ndarray::Array4::<f32>::zeros((0, 0, 0, 0))
-        } else {
-            let first_shape = processed_tensors[0].shape().to_vec();
-            let (channels, height, width) = (first_shape[1], first_shape[2], first_shape[3]);
-            if !processed_tensors.iter().all(|t| {
-                t.shape()[1] == channels && t.shape()[2] == height && t.shape()[3] == width
-            }) {
+            shape_info_list.push([
+                orig_h,
+                orig_w,
+                scale,
+                (height - h) as f32,
+                (width - w) as f32,
+                target_size,
+            ]);
+            if images.len() == 1 && (height, width) == (h, w) {
+                return Ok((normalized, shape_info_list));
+            }
+            let (_, channels, rows, cols) = normalized.dim();
+            let shape = if needs_padding {
+                (images.len(), 3, height, width)
+            } else {
+                (images.len(), channels, rows, cols)
+            };
+            let batch = batch.get_or_insert_with(|| ndarray::Array4::zeros(shape));
+            if batch.dim() != shape || channels != shape.1 || rows > shape.2 || cols > shape.3 {
                 return Err(OCRError::InvalidInput {
-                    message: "SLANet preprocess produced tensors with inconsistent shapes"
-                        .to_string(),
+                    message: "SLANet preprocess produced tensors with inconsistent shapes".into(),
                 });
             }
-
-            let mut batch =
-                ndarray::Array4::<f32>::zeros((processed_tensors.len(), channels, height, width));
-            for (i, tensor) in processed_tensors.iter().enumerate() {
-                batch
-                    .slice_mut(s![i, .., .., ..])
-                    .assign(&tensor.slice(s![0, .., .., ..]));
-            }
             batch
-        };
-
+                .slice_mut(s![i, .., ..rows, ..cols])
+                .assign(&normalized.slice(s![0, .., .., ..]));
+        }
+        let batch_tensor = batch.unwrap_or_else(|| ndarray::Array4::zeros((0, 0, 0, 0)));
         Ok((batch_tensor, shape_info_list))
     }
 
@@ -179,48 +176,26 @@ impl SLANetModel {
         let input_name = self.inference.input_name();
         let inputs = vec![(input_name, TensorInput::Array4(batch_tensor))];
 
-        let outputs = self
-            .inference
-            .infer(&inputs)
-            .map_err(|e| OCRError::Inference {
-                model_name: "SLANet".to_string(),
-                context: format!(
-                    "failed to run inference on batch with shape {:?}",
-                    batch_tensor.shape()
-                ),
-                source: Box::new(e),
-            })?;
-
-        if outputs.len() < 2 {
-            return Err(OCRError::InvalidInput {
-                message: format!("SLANet: expected at least 2 outputs, got {}", outputs.len()),
-            });
-        }
-
-        let bbox_preds =
-            outputs[0]
-                .1
-                .clone()
-                .try_into_array3_f32()
-                .map_err(|e| OCRError::Inference {
-                    model_name: "SLANet".to_string(),
-                    context: "failed to convert first output (bbox_preds) to 3D array".to_string(),
-                    source: Box::new(e),
-                })?;
-
-        let structure_logits =
-            outputs[1]
-                .1
-                .clone()
-                .try_into_array3_f32()
-                .map_err(|e| OCRError::Inference {
-                    model_name: "SLANet".to_string(),
-                    context: "failed to convert second output (structure_logits) to 3D array"
-                        .to_string(),
-                    source: Box::new(e),
-                })?;
-
-        Ok((bbox_preds, structure_logits))
+        self.inference.infer_with_outputs(&inputs, |outputs| {
+            let [boxes, logits, ..] = outputs else {
+                return Err(OCRError::InvalidInput {
+                    message: format!("SLANet: expected two outputs, got {}", outputs.len()),
+                });
+            };
+            let array3 = |value: &ort::value::DynValue| {
+                let (shape, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| OCRError::tensor_operation("SLANet output", e))?;
+                let &[b, n, d] = shape.as_ref() else {
+                    return Err(OCRError::InvalidInput {
+                        message: format!("SLANet: expected rank 3, got {shape:?}"),
+                    });
+                };
+                ndarray::Array3::from_shape_vec((b as usize, n as usize, d as usize), data.to_vec())
+                    .map_err(|e| OCRError::tensor_operation("SLANet output shape", e))
+            };
+            Ok((array3(boxes)?, array3(logits)?))
+        })
     }
 
     /// Runs the complete forward pass: preprocess -> infer.
@@ -233,7 +208,11 @@ impl SLANetModel {
     /// - `fetch_name_0`: bbox predictions [batch, seq, 8]
     /// - `fetch_name_1`: structure logits [batch, seq, vocab_size]
     pub fn forward(&self, images: Vec<RgbImage>) -> Result<SLANetModelOutput, OCRError> {
-        let (batch_tensor, shape_info) = self.preprocess(images)?;
+        self.forward_refs(&images.iter().collect::<Vec<_>>())
+    }
+
+    pub(crate) fn forward_refs(&self, images: &[&RgbImage]) -> Result<SLANetModelOutput, OCRError> {
+        let (batch_tensor, shape_info) = self.preprocess_refs(images)?;
         // CRITICAL: Model outputs bbox first, then structure logits
         let (bbox_preds, structure_logits) = self.infer(&batch_tensor)?;
 
@@ -248,8 +227,8 @@ impl SLANetModel {
 /// Builder for SLANet model.
 #[derive(Debug, Default)]
 pub struct SLANetModelBuilder {
-    /// Input shape override (if None, will be parsed from ONNX)
-    input_shape: Option<InputShape>,
+    /// Input size override `(height, width)` (if None, will be parsed from ONNX)
+    input_size: Option<(u32, u32)>,
     /// ONNX Runtime session configuration
     ort_config: Option<crate::core::config::OrtSessionConfig>,
 }
@@ -258,25 +237,14 @@ impl SLANetModelBuilder {
     /// Creates a new SLANet model builder.
     pub fn new() -> Self {
         Self {
-            input_shape: None,
+            input_size: None,
             ort_config: None,
         }
     }
 
-    /// Sets the input image size (height, width).
-    ///
-    /// This is a convenience method that creates an InputShape with dynamic batch.
-    /// For more control, use `input_shape()` directly.
+    /// Sets the fixed input image size `(height, width)`.
     pub fn input_size(mut self, size: (u32, u32)) -> Self {
-        self.input_shape = Some(InputShape::dynamic_batch(3, size.0 as i64, size.1 as i64));
-        self
-    }
-
-    /// Sets the input shape directly.
-    ///
-    /// If not set, the input shape will be parsed from the ONNX model.
-    pub fn input_shape(mut self, shape: InputShape) -> Self {
-        self.input_shape = Some(shape);
+        self.input_size = Some(size);
         self
     }
 
@@ -288,10 +256,10 @@ impl SLANetModelBuilder {
 
     /// Builds the SLANet model.
     ///
-    /// The input shape is determined in the following order:
-    /// 1. If explicitly set via `input_shape()` or `input_size()`, use that
-    /// 2. Otherwise, parse from ONNX model metadata
-    /// 3. If ONNX has dynamic spatial dimensions, use default 512x512
+    /// The input size is determined in the following order:
+    /// 1. If explicitly set via `input_size()`, use that
+    /// 2. Otherwise, parse from ONNX model metadata (dynamic spatial dims keep `None`)
+    /// 3. If ONNX metadata is unavailable, use default 512x512
     pub fn build(
         self,
         model_source: impl Into<crate::core::ModelSource>,
@@ -308,26 +276,22 @@ impl SLANetModelBuilder {
             OrtInfer::new(model_source, None)?
         };
 
-        // Determine input shape: user override > ONNX metadata > default
-        let input_shape = if let Some(shape) = self.input_shape {
-            // User explicitly set input shape
-            shape
+        let fixed_input_size = if let Some(size) = self.input_size {
+            Some(size)
         } else if let Some(onnx_dims) = inference.primary_input_shape() {
-            // Try to parse from ONNX model
-            InputShape::from_onnx_dims(&onnx_dims).unwrap_or_else(|| {
-                // Fallback to default if ONNX parsing fails
-                InputShape::dynamic_batch(3, 512, 512)
-            })
+            if onnx_dims.len() == 4 {
+                match (onnx_dims[2], onnx_dims[3]) {
+                    (h, w) if h >= 0 && w >= 0 => Some((h as u32, w as u32)),
+                    _ => None,
+                }
+            } else {
+                Some((512, 512))
+            }
         } else {
-            // No ONNX shape available, use default
-            InputShape::dynamic_batch(3, 512, 512)
+            Some((512, 512))
         };
 
-        tracing::debug!(
-            "SLANet input shape: {} (fixed_spatial: {})",
-            input_shape,
-            input_shape.has_fixed_spatial()
-        );
+        tracing::debug!("SLANet fixed_input_size: {:?}", fixed_input_size);
 
         // Create normalizer for SLANet.
         // Configs normalize BGR images with ImageNet stats in that order
@@ -340,6 +304,6 @@ impl SLANetModelBuilder {
             Some(crate::processors::types::ColorOrder::BGR),
         )?;
 
-        Ok(SLANetModel::new(inference, normalizer, input_shape))
+        Ok(SLANetModel::new(inference, normalizer, fixed_input_size))
     }
 }

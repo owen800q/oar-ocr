@@ -24,33 +24,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Default layout checkpoint downloaded for layout-composed models.
-pub const DEFAULT_LAYOUT_REPO: &str = "PaddlePaddle/PP-DocLayoutV3_safetensors";
+pub const DEFAULT_LAYOUT_REPO: &str = DEFAULT_LAYOUT_V4_REPO;
 
-/// Default layout checkpoint downloaded for PaddleOCR-VL-1.8, which its
-/// official pipeline pairs with PP-DocLayoutV4.
+/// PP-DocLayoutV4 checkpoint repository.
 pub const DEFAULT_LAYOUT_V4_REPO: &str = "PaddlePaddle/PP-DocLayoutV4_safetensors";
 
-/// Checkpoints ModelScope publishes under a different organization than
-/// Hugging Face. The mirrors were verified to carry the same files, with
-/// matching safetensors hashes.
-const MODELSCOPE_ALIASES: &[(&str, &str)] = &[
-    ("baidu/Unlimited-OCR-2", "PaddlePaddle/Unlimited-OCR-2"),
-    ("zai-org/GLM-OCR", "ZhipuAI/GLM-OCR"),
-    (
-        "tencent/Youtu-Parsing-Omni",
-        "tencent-community/Youtu-Parsing-Omni",
-    ),
-];
-
-/// Checkpoints ModelScope does not carry at all; selecting ModelScope
-/// downloads these from Hugging Face instead. (`Tencent-Hunyuan/HunyuanOCR`
-/// exists on ModelScope but is a different, 1.0-style repo layout rather than
-/// a mirror of the Hugging Face one, so it is deliberately not aliased.)
-const HF_FALLBACK_REPOS: &[&str] = &[
-    "SoMarkAI/OXR-1.0",
-    "tencent/HunyuanOCR",
-    "tencent/WeVisDoc-2B",
-    "tencent/WeVisDoc-4B",
+pub(super) const QWEN35_FILES: &[&str] = &[
+    "config.json",
+    "processor_config.json",
+    "tokenizer.json",
+    "model.safetensors",
 ];
 
 /// Where checkpoints are downloaded from.
@@ -166,11 +149,12 @@ fn encode_path(value: &str) -> String {
 /// Download options for [`AnyPageParser::from_pretrained`](crate::AnyPageParser::from_pretrained).
 ///
 /// Defaults download from ModelScope at the source's default revision, and
-/// the layout-composed models get [`DEFAULT_LAYOUT_REPO`] ([`DEFAULT_LAYOUT_V4_REPO`] for
-/// PaddleOCR-VL-1.8).
+/// layout-composed models use [`DEFAULT_LAYOUT_REPO`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct AnyPageParserPretrainedOptions {
+    /// Granite Docling acceleration options.
+    pub granite_docling: crate::GraniteDoclingLoadOptions,
     /// GLM-OCR load options.
     pub glm: crate::GlmOcrLoadOptions,
     /// Jina OCR load options.
@@ -180,13 +164,22 @@ pub struct AnyPageParserPretrainedOptions {
     /// Override the model revision. The Hugging Face defaults pin their release commits.
     pub revision: Option<String>,
     /// Layout checkpoint repo downloaded for layout-composed models. `None`
-    /// means [`DEFAULT_LAYOUT_V4_REPO`] for PaddleOCR-VL-1.8 and [`DEFAULT_LAYOUT_REPO`] otherwise.
+    /// means [`DEFAULT_LAYOUT_REPO`].
     pub layout: Option<String>,
     /// Use a local PP-DocLayout directory instead of downloading one.
     pub layout_dir: Option<PathBuf>,
 }
 
 impl AnyPageParserPretrainedOptions {
+    /// Set the Granite Docling acceleration options.
+    pub fn with_granite_docling_options(
+        mut self,
+        options: crate::GraniteDoclingLoadOptions,
+    ) -> Self {
+        self.granite_docling = options;
+        self
+    }
+
     /// Set the GLM-OCR load options.
     pub fn with_glm_options(mut self, options: crate::GlmOcrLoadOptions) -> Self {
         self.glm = options;
@@ -228,12 +221,8 @@ impl AnyPageParserPretrainedOptions {
         self.source.unwrap_or_default()
     }
 
-    /// The layout repo downloaded for `model`.
-    pub(crate) fn layout_for(&self, model: crate::AnyPageParserModel) -> &str {
-        self.layout.as_deref().unwrap_or(match model {
-            crate::AnyPageParserModel::PaddleOcrVl1_8 => DEFAULT_LAYOUT_V4_REPO,
-            _ => DEFAULT_LAYOUT_REPO,
-        })
+    pub(crate) fn layout_repo(&self) -> &str {
+        self.layout.as_deref().unwrap_or(DEFAULT_LAYOUT_REPO)
     }
 }
 
@@ -352,7 +341,7 @@ fn cache_root() -> PathBuf {
             return dir;
         }
     }
-    dirs::home_dir()
+    std::env::home_dir()
         .map(|home| home.join(".oar"))
         .unwrap_or_else(|| PathBuf::from(".oar"))
 }
@@ -437,12 +426,15 @@ fn resolve_remote(source: DownloadSource, repo: &str) -> (DownloadSource, String
     if source == DownloadSource::HuggingFace {
         return (source, repo.to_string());
     }
-    if let Some((_, alias)) = MODELSCOPE_ALIASES.iter().find(|(id, _)| *id == repo) {
-        return (source, alias.to_string());
-    }
-    if HF_FALLBACK_REPOS.contains(&repo) {
-        tracing::info!("{repo} is not published on ModelScope; downloading from Hugging Face");
-        return (DownloadSource::HuggingFace, repo.to_string());
+    // Arbitrary snapshot IDs are accepted; mirror rules apply to exact canonical IDs.
+    if let Some(model) = super::any_page_parser::model_for_repo(repo) {
+        if let Some(alias) = model.mirror() {
+            return (source, alias.to_owned());
+        }
+        if model.huggingface_only() {
+            tracing::info!("{repo} is not published on ModelScope; downloading from Hugging Face");
+            return (DownloadSource::HuggingFace, repo.to_owned());
+        }
     }
     (source, repo.to_string())
 }
@@ -975,23 +967,15 @@ fn encode_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// PaddleOCR-VL-1.8 pairs with PP-DocLayoutV4 unless a layout repo is
-    /// named; every other layout-composed model keeps PP-DocLayoutV3.
     #[test]
-    fn default_layout_repo_follows_the_model() {
-        use crate::AnyPageParserModel;
+    fn layout_repo_defaults_to_v4_and_accepts_an_override() {
         let options = AnyPageParserPretrainedOptions::default();
         assert_eq!(
-            options.layout_for(AnyPageParserModel::PaddleOcrVl1_8),
-            DEFAULT_LAYOUT_V4_REPO
+            options.layout_repo(),
+            "PaddlePaddle/PP-DocLayoutV4_safetensors"
         );
         assert_eq!(
-            options.layout_for(AnyPageParserModel::PaddleOcrVl1_6),
-            DEFAULT_LAYOUT_REPO
-        );
-        let options = options.with_layout("custom/layout");
-        assert_eq!(
-            options.layout_for(AnyPageParserModel::PaddleOcrVl1_8),
+            options.with_layout("custom/layout").layout_repo(),
             "custom/layout"
         );
     }

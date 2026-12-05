@@ -31,6 +31,7 @@ use std::{
 };
 
 const PARSERS: &[AnyPageParserModel] = &[
+    AnyPageParserModel::GraniteDoclingV2_2B,
     AnyPageParserModel::HpdParsing,
     AnyPageParserModel::HunyuanOcr,
     AnyPageParserModel::JinaOcr,
@@ -114,12 +115,26 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     rayon::ThreadPoolBuilder::new().build_global()?;
-    let (paths, json) = match &cli.command {
-        Command::Ocr(args) => (&args.images, args.format == OcrFormat::Json),
-        Command::Structure(args) => (&args.images, args.format == PageFormat::Json),
-        Command::Indra(args) => (&args.images, args.format == IndraFormat::Json),
-        Command::Parse(args) => (&args.images, args.format == PageFormat::Json),
+    let (paths, format) = match &cli.command {
+        Command::Ocr(args) => (
+            &args.images,
+            match args.format {
+                OcrFormat::Json => PageFormat::Json,
+                OcrFormat::Text => PageFormat::Markdown,
+            },
+        ),
+        Command::Structure(args) => (&args.images, args.format),
+        Command::Indra(args) => (
+            &args.images,
+            match args.format {
+                IndraFormat::Json => PageFormat::Json,
+                IndraFormat::Doclang => PageFormat::Doclang,
+                IndraFormat::Markdown | IndraFormat::Text => PageFormat::Markdown,
+            },
+        ),
+        Command::Parse(args) => (&args.images, args.format),
     };
+    let doclang = format == PageFormat::Doclang;
     let inputs = paths
         .iter()
         .map(|path| {
@@ -127,7 +142,7 @@ fn run(cli: Cli) -> Result<()> {
                 .with_context(|| format!("could not open {}", path.display()))
         })
         .collect::<Result<Vec<_>>>()?;
-    let destinations = output_paths(&inputs, &cli.common, json)?;
+    let destinations = output_paths(&inputs, &cli.common, format)?;
     let devices = args::split_devices(&cli.common.device);
     let multi = devices.len() > 1;
     let inputs = inputs
@@ -136,8 +151,8 @@ fn run(cli: Cli) -> Result<()> {
         .collect::<Vec<_>>();
     let inputs = &inputs;
     let mode = OutputMode {
-        json,
-        array: inputs.iter().any(|input| input.is_pdf())
+        format,
+        array: (format == PageFormat::Json && inputs.iter().any(|input| input.is_pdf()))
             || inputs.iter().map(|input| input.pages.len()).sum::<usize>() != 1,
     };
     let total_pages: usize = inputs.iter().map(|input| input.pages.len()).sum();
@@ -308,11 +323,11 @@ fn run(cli: Cli) -> Result<()> {
                         replica_count: devices.len(),
                     },
                     make_replica,
-                    |model: &mut OARStructure,
-                     images: Vec<RgbImage>,
-                     pages: &[(Arc<Input>, usize)],
-                     first_index: usize|
-                     -> Result<Vec<Document>> {
+                    move |model: &mut OARStructure,
+                          images: Vec<RgbImage>,
+                          pages: &[(Arc<Input>, usize)],
+                          first_index: usize|
+                          -> Result<Vec<Document>> {
                         let dimensions =
                             images.iter().map(RgbImage::dimensions).collect::<Vec<_>>();
                         model
@@ -326,7 +341,11 @@ fn run(cli: Cli) -> Result<()> {
                                 page.index = first_index + offset;
                                 let (width, height) = dimensions[offset];
                                 Ok(Document {
-                                    text: page.to_markdown(),
+                                    text: if doclang {
+                                        page.to_doclang(width, height)
+                                    } else {
+                                        page.to_markdown()
+                                    },
                                     json: page.to_json(width, height),
                                 })
                             })
@@ -356,7 +375,11 @@ fn run(cli: Cli) -> Result<()> {
                             page.index = first_index + offset;
                             let (width, height) = dimensions[offset];
                             Ok(Document {
-                                text: page.to_markdown(),
+                                text: if doclang {
+                                    page.to_doclang(width, height)
+                                } else {
+                                    page.to_markdown()
+                                },
                                 json: page.to_json(width, height),
                             })
                         })
@@ -365,14 +388,15 @@ fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Parse(args) => {
-            let batch_size = args.model.context("missing --model")?.pages_per_request();
+            let model = args.model.unwrap_or(AnyPageParserModel::PaddleOcrVl1_8);
+            let batch_size = model.pages_per_request();
             let mut options = AnyPageParserOptions::default();
             if let Some(tokens) = args.max_tokens {
                 options = options.with_max_new_tokens(tokens);
             }
             if multi {
                 let make_replica =
-                    replica_factory(&devices, |device: &str| load_parser(args, device));
+                    replica_factory(&devices, |device: &str| load_parser(args, model, device));
                 tracing::info!(
                     "Page parsers loading on {} device(s); parsing {total_pages} page(s)",
                     devices.len()
@@ -389,11 +413,11 @@ fn run(cli: Cli) -> Result<()> {
                     },
                     make_replica,
                     move |parser, images, pages, _| {
-                        parse_documents(parser, &images, &options, &pages[0].0)
+                        parse_documents(parser, &images, &options, &pages[0].0, doclang)
                     },
                 );
             }
-            let parser = load_parser(args, &devices[0])?;
+            let parser = load_parser(args, model, &devices[0])?;
             tracing::info!("Page parser loaded; parsing {total_pages} page(s)");
             process_inputs(
                 inputs,
@@ -402,7 +426,7 @@ fn run(cli: Cli) -> Result<()> {
                 mode,
                 batch_size,
                 true,
-                |images, pages, _| parse_documents(&parser, &images, &options, pages[0].0),
+                |images, pages, _| parse_documents(&parser, &images, &options, pages[0].0, doclang),
             )
         }
     }
@@ -413,6 +437,7 @@ fn parse_documents(
     images: &[RgbImage],
     options: &AnyPageParserOptions,
     input: &Input,
+    doclang: bool,
 ) -> Result<Vec<Document>> {
     let document = parser
         .parse_document(images, options)
@@ -429,19 +454,23 @@ fn parse_documents(
             for diagnostic in &page.diagnostics {
                 tracing::warn!("{}: {}", input.path.display(), diagnostic.message);
             }
-            let text = page.markdown.clone().unwrap_or_else(|| {
-                let blocks = page
-                    .blocks
-                    .iter()
-                    .filter_map(|b| b.content.as_deref())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if blocks.is_empty() {
-                    page.raw_output.clone().unwrap_or_default()
-                } else {
-                    blocks
-                }
-            });
+            let text = if doclang {
+                page.to_doclang()
+            } else {
+                page.markdown.clone().unwrap_or_else(|| {
+                    let blocks = page
+                        .blocks
+                        .iter()
+                        .filter_map(|b| b.content.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if blocks.is_empty() {
+                        page.raw_output.clone().unwrap_or_default()
+                    } else {
+                        blocks
+                    }
+                })
+            };
             Document {
                 text,
                 json: page.to_json(image.width(), image.height()),
@@ -551,7 +580,11 @@ fn probe_classic_device(device: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
+fn load_parser(
+    args: &args::Parse,
+    model: AnyPageParserModel,
+    device: &str,
+) -> Result<AnyPageParser> {
     if device.starts_with("cuda:") {
         ensure!(
             cfg!(feature = "cuda"),
@@ -564,9 +597,6 @@ fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
             "Metal requires macOS and a build with --features metal; use --device cpu instead"
         );
     }
-    let model = args
-        .model
-        .context("specify --model, or use --list-models")?;
     if let Some(dir) = &args.layout_dir {
         ensure!(
             dir.is_dir(),
@@ -587,7 +617,7 @@ fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
             options = options.with_layout_dir(layout);
         }
         return AnyPageParser::from_dir_with_options(model, dir, device, &options)
-            .context("could not load the local parser; check that the checkpoint matches --model, and provide --layout-dir for PaddleOCR-VL, GLM-OCR, or TeleOCR");
+            .context("could not load the local parser; check that the checkpoint matches --model, and provide --layout-dir for layout-composed models");
     }
     #[cfg(feature = "auto-download")]
     {
@@ -618,16 +648,24 @@ fn load_parser(args: &args::Parse, device: &str) -> Result<AnyPageParser> {
     )
 }
 
-fn output_paths(inputs: &[Input], common: &Common, json: bool) -> Result<Option<Vec<PathBuf>>> {
+fn output_paths(
+    inputs: &[Input],
+    common: &Common,
+    format: PageFormat,
+) -> Result<Option<Vec<PathBuf>>> {
     let Some(directory) = &common.output else {
         return Ok(None);
+    };
+    let extension = match format {
+        PageFormat::Json => "json",
+        PageFormat::Markdown => "md",
+        PageFormat::Doclang => "doclang",
     };
     let outputs = inputs
         .iter()
         .map(|input| {
             let name = input.path.file_name().context("input has no filename")?;
             let stem = input.path.file_stem().context("input has no stem")?;
-            let extension = if json { "json" } else { "md" };
             Ok(input
                 .pages
                 .iter()
@@ -702,8 +740,6 @@ fn process_inputs(
     mut process: impl FnMut(Vec<RgbImage>, &[(&Input, usize)], usize) -> Result<Vec<Document>>,
 ) -> Result<()> {
     let mut out = io::stdout().lock();
-    let json = mode.json;
-    let array = mode.array;
     let mut index = 0;
     let mut pages = inputs
         .iter()
@@ -741,7 +777,7 @@ fn process_inputs(
             index += 1;
         }
     }
-    finish_output(&mut out, destinations.is_none(), json, array)?;
+    finish_output(&mut out, destinations.is_none(), mode)?;
     Ok(())
 }
 
@@ -749,7 +785,7 @@ fn process_inputs(
 /// multiple pages stream to stdout.
 #[derive(Clone, Copy)]
 struct OutputMode {
-    json: bool,
+    format: PageFormat,
     array: bool,
 }
 
@@ -763,7 +799,9 @@ fn write_document(
     mode: OutputMode,
     index: usize,
 ) -> Result<()> {
-    let OutputMode { json, array } = mode;
+    let OutputMode { format, array } = mode;
+    let json = format == PageFormat::Json;
+    let doclang = format == PageFormat::Doclang;
     if let Some(page) = document.json.get_mut("page") {
         page["index"] = (number - 1).into();
         document.json["source"] = input.path.to_string_lossy().into_owned().into();
@@ -788,6 +826,18 @@ fn write_document(
                 )
             })?;
         file.write_all(text.as_bytes())?;
+    } else if doclang && array {
+        write!(
+            out,
+            "{}{}",
+            if index == 0 {
+                "<doclang>"
+            } else {
+                "<page_break/>"
+            },
+            oar_ocr_vl::render::doclang::page_fragment(&document.text)
+                .context("invalid DocLang page")?
+        )?;
     } else if json {
         if array {
             // The array opens with its first document, so a run that fails
@@ -796,7 +846,7 @@ fn write_document(
         }
         serde_json::to_writer_pretty(out, &document.json)?;
     } else {
-        if input.is_pdf() {
+        if !doclang && input.is_pdf() {
             writeln!(out, "\n<!-- {}: page {number} -->\n", input.path.display())?;
         }
         writeln!(out, "{}", document.text)?;
@@ -804,9 +854,13 @@ fn write_document(
     Ok(())
 }
 
-/// Close a streamed JSON array when documents went to stdout.
-fn finish_output(out: &mut impl Write, stdout: bool, json: bool, array: bool) -> Result<()> {
-    if stdout && json {
+/// Close the document or JSON array streamed to stdout.
+fn finish_output(out: &mut impl Write, stdout: bool, mode: OutputMode) -> Result<()> {
+    let OutputMode { format, array } = mode;
+    if stdout && format == PageFormat::Doclang && array {
+        writeln!(out, "</doclang>")?;
+    }
+    if stdout && format == PageFormat::Json {
         if array {
             write!(out, "\n]")?;
         }
@@ -852,8 +906,6 @@ where
         replica_count,
     } = run;
     let total: usize = inputs.iter().map(|input| input.pages.len()).sum();
-    let json = mode.json;
-    let array = mode.array;
     let _ = &total;
     let mut out = io::stdout().lock();
     let pages: Vec<(Arc<Input>, usize)> = inputs
@@ -923,13 +975,65 @@ where
         },
         write_chunk,
     )?;
-    finish_output(&mut out, destinations.is_none(), json, array)?;
+    finish_output(&mut out, destinations.is_none(), mode)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_and_vl_doclang_match_and_stream_as_one_document() {
+        use oar_ocr::{
+            domain::structure::{
+                LayoutElement, LayoutElementType, StructureResult, TableResult, TableType,
+            },
+            processors::BoundingBox,
+        };
+        use oar_ocr_vl::{DocumentBlock, PageDocument};
+        let b = BoundingBox::from_coords(0., 0., 100., 200.);
+        let html = "<table><tr><th rowspan='2' colspan='2'>A &amp; B</th><td>X</td></tr><tr><th scope='row'>Y</th></tr></table>";
+        let mut table = TableResult::new(b.clone(), TableType::Wired);
+        table.html_structure = Some(html.into());
+        let classic = StructureResult::new("table.png", 0)
+            .with_layout_elements(vec![LayoutElement::new(b, LayoutElementType::Table, 1.)])
+            .with_tables(vec![table]);
+        let vl = PageDocument {
+            blocks: vec![DocumentBlock {
+                block_type: "table".into(),
+                content: Some(html.into()),
+                angle: None,
+                bbox: [0., 0., 1., 1.],
+            }],
+            ..Default::default()
+        };
+        let expected = r#"<doclang><table><location value="0"/><location value="0"/><location value="511"/><location value="511"/><ched/>A &amp; B<lcel/><fcel/>X<nl/><ucel/><xcel/><rhed/>Y<nl/></table></doclang>"#;
+        assert_eq!(classic.to_doclang(100, 200), expected);
+        assert_eq!(vl.to_doclang(), expected);
+        let input = Input::open(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),
+            None,
+        )
+        .unwrap();
+        let mode = OutputMode {
+            format: PageFormat::Doclang,
+            array: true,
+        };
+        let mut bytes = Vec::new();
+        let mut document = Document {
+            text: expected.into(),
+            json: Value::Null,
+        };
+        for index in 0..2 {
+            write_document(&mut bytes, &mut document, &input, 1, None, mode, index).unwrap();
+        }
+        finish_output(&mut bytes, true, mode).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap().trim_end(),
+            oar_ocr_vl::DocumentOutput::from_pages(vec![vl.clone(), vl]).to_doclang()
+        );
+    }
 
     #[test]
     fn joint_batches_keep_input_boundaries() {

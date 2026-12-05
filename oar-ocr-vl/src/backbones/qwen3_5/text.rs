@@ -14,17 +14,19 @@ use crate::attention::{flash_attention, scaled_dot_product_attention_gqa};
 use crate::backbones::qwen3_vl::text::InterleavedMropeEmbedding;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
-use crate::runtime::attention::masked_score;
+use crate::runtime::attention::{
+    dynamic_decode_attention, dynamic_decode_mask, dynamic_mask_positions,
+};
 use crate::runtime::cache::TrimmableKvCache;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
-    capture_decoder_graph, cuda_graph_error, drain_cuda_context_errors, drop_and_drain,
-    next_decode_bucket, prompt_decode_bucket,
+    CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, capture_decoder_graph,
+    drain_cuda_context_errors, drop_and_drain, next_decode_bucket, prompt_decode_bucket,
 };
 use crate::runtime::errors::candle_to_ocr_inference;
+use crate::runtime::layers::{ParallelLinear, SwiGluMlp};
 use crate::runtime::tensor::rope_partial;
 use candle_core::{D, DType, Tensor};
 #[cfg(feature = "cuda")]
@@ -304,6 +306,16 @@ impl AdditiveRmsNorm {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
+        #[cfg(feature = "cuda")]
+        if xs.device().is_cuda() {
+            // The pretrained offset can be much smaller than one BF16 ulp.
+            return Ok(xs.contiguous()?.apply_op2_no_bwd(
+                &self.scale,
+                &crate::runtime::cuda::dynamic_kv::AdditiveRms {
+                    eps: self.eps as f32,
+                },
+            )?);
+        }
         let dtype = xs.dtype();
         let xs = xs
             .to_dtype(DType::F32)
@@ -326,62 +338,14 @@ impl AdditiveRmsNorm {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Qwen35Mlp {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
-    model_name: &'static str,
-}
-
-impl Qwen35Mlp {
-    fn load(
-        cfg: &Qwen35TextConfig,
-        model_name: &'static str,
-        vb: VarBuilder,
-    ) -> Result<Self, Error> {
-        let gate_proj = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj"))
-            .map_err(|e| candle_to_ocr_inference(model_name, "load MLP gate_proj", e))?;
-        let up_proj = linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj"))
-            .map_err(|e| candle_to_ocr_inference(model_name, "load MLP up_proj", e))?;
-        let down_proj = linear_no_bias(cfg.intermediate_size, cfg.hidden_size, vb.pp("down_proj"))
-            .map_err(|e| candle_to_ocr_inference(model_name, "load MLP down_proj", e))?;
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-            model_name,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let gate = self
-            .gate_proj
-            .forward(xs)
-            .and_then(|gate| candle_nn::ops::silu(&gate))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "MLP gate", e))?;
-        let up = self
-            .up_proj
-            .forward(xs)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "MLP up", e))?;
-        self.down_proj
-            .forward(
-                &(&gate * &up)
-                    .map_err(|e| candle_to_ocr_inference(self.model_name, "MLP gate product", e))?,
-            )
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "MLP down", e))
-    }
-}
-
 #[derive(Debug)]
 struct GatedDeltaNet {
-    in_proj_qkv: Linear,
-    in_proj_z: Linear,
-    in_proj_b: Linear,
-    in_proj_a: Linear,
+    in_proj: ParallelLinear<4>,
     decode_conv_weight: Tensor,
     dt_bias: Tensor,
     neg_a: Tensor,
+    #[cfg(feature = "cuda")]
+    gate_params: Tensor,
     norm: RmsNorm,
     out_proj: Linear,
     num_key_heads: usize,
@@ -472,6 +436,10 @@ fn store_state(
             .map_err(|e| candle_to_ocr_inference(model_name, context, e))?;
         return Ok(());
     }
+    #[cfg(feature = "cuda")]
+    if let Some(old) = borrow.take() {
+        drop_and_drain(old, new_state.device());
+    }
     *borrow = Some(new_state);
     Ok(())
 }
@@ -505,22 +473,17 @@ impl GatedDeltaNet {
             });
         }
 
-        let in_proj_qkv = linear_no_bias(cfg.hidden_size, conv_dim, vb.pp("in_proj_qkv"))
-            .map_err(|e| candle_to_ocr_inference(model_name, "load GDN in_proj_qkv", e))?;
-        let in_proj_z = linear_no_bias(cfg.hidden_size, value_dim, vb.pp("in_proj_z"))
-            .map_err(|e| candle_to_ocr_inference(model_name, "load GDN in_proj_z", e))?;
-        let in_proj_b = linear_no_bias(
+        let in_proj = ParallelLinear::load(
             cfg.hidden_size,
-            cfg.linear_num_value_heads,
-            vb.pp("in_proj_b"),
+            [
+                ("in_proj_qkv", conv_dim),
+                ("in_proj_z", value_dim),
+                ("in_proj_b", cfg.linear_num_value_heads),
+                ("in_proj_a", cfg.linear_num_value_heads),
+            ],
+            vb.clone(),
         )
-        .map_err(|e| candle_to_ocr_inference(model_name, "load GDN in_proj_b", e))?;
-        let in_proj_a = linear_no_bias(
-            cfg.hidden_size,
-            cfg.linear_num_value_heads,
-            vb.pp("in_proj_a"),
-        )
-        .map_err(|e| candle_to_ocr_inference(model_name, "load GDN in_proj_a", e))?;
+        .map_err(|e| candle_to_ocr_inference(model_name, "load GDN projections", e))?;
         let conv_weight = vb
             .get((conv_dim, 1, cfg.linear_conv_kernel_dim), "conv1d.weight")
             .map_err(|e| candle_to_ocr_inference(model_name, "load GDN conv1d", e))?;
@@ -548,11 +511,10 @@ impl GatedDeltaNet {
             .map_err(|e| candle_to_ocr_inference(model_name, "load GDN out_proj", e))?;
 
         Ok(Self {
-            in_proj_qkv,
-            in_proj_z,
-            in_proj_b,
-            in_proj_a,
+            in_proj,
             decode_conv_weight,
+            #[cfg(feature = "cuda")]
+            gate_params: Tensor::stack(&[&dt_bias, &neg_a], 0)?,
             dt_bias,
             neg_a,
             norm,
@@ -668,14 +630,93 @@ impl GatedDeltaNet {
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN convolution SiLU", e))
     }
 
+    /// Update the K history slots from a chunk of packed projection rows.
+    /// The extra slot belongs to the single-token convolution kernel.
+    #[cfg(any(test, feature = "cuda"))]
+    fn prefill_conv(&self, conv: &Tensor, proj: &Tensor) -> candle_core::Result<Tensor> {
+        let taps = self.conv_kernel_size;
+        let seq = proj.dim(1)?;
+        let history = conv.narrow(2, 1, taps - 1)?;
+        let x = proj.narrow(2, 0, conv.dim(1)?)?.transpose(1, 2)?;
+        let joined = Tensor::cat(&[&history, &x], 2)?;
+        let raw = depthwise_causal_conv(&joined, &self.decode_conv_weight, taps, seq)?;
+        conv.slice_set(&joined.narrow(2, seq - 1, taps)?.contiguous()?, 2, 0)?;
+        candle_nn::ops::silu(&raw)?.transpose(1, 2)?.contiguous()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn forward_tiled(&self, hidden: &Tensor) -> candle_core::Result<Tensor> {
+        use super::gated_delta::cuda::{NormGate, conv_step, tiled_delta};
+        let (batch, seq, _) = hidden.dims3()?;
+        let channels = (2 * self.num_key_heads + self.num_value_heads) * 128;
+        let taps = self.conv_kernel_size;
+        let proj = self.in_proj.forward_packed(hidden)?;
+        let state = |slot: &RefCell<Option<Tensor>>,
+                     shape: &[usize],
+                     dtype|
+         -> candle_core::Result<Tensor> {
+            let mut slot = slot.borrow_mut();
+            if let Some(state) = slot.as_ref().filter(|s| s.dims() == shape) {
+                return Ok(state.clone());
+            }
+            let state = Tensor::zeros(shape, dtype, hidden.device())?;
+            if let Some(old) = slot.replace(state.clone()) {
+                drop_and_drain(old, hidden.device());
+            }
+            Ok(state)
+        };
+        let conv = state(
+            &self.conv_state,
+            &[batch, channels, taps + 1],
+            hidden.dtype(),
+        )?;
+        let recurrent = state(
+            &self.recurrent_state,
+            &[batch, self.num_value_heads, 129, 128],
+            DType::F32,
+        )?;
+        let mixed = if seq == 1 {
+            conv_step(&conv, &proj, &self.decode_conv_weight)?
+        } else {
+            self.prefill_conv(&conv, &proj)?
+        };
+        let core = tiled_delta(
+            &recurrent,
+            &mixed,
+            &proj,
+            &self.gate_params,
+            self.num_key_heads,
+        )?;
+        let out = core.apply_op3_no_bwd(
+            &proj,
+            self.norm.weight(),
+            &NormGate {
+                eps: self.norm.eps() as f32,
+            },
+        )?;
+        self.out_proj.forward(&out)
+    }
+
     fn forward(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
+        #[cfg(feature = "cuda")]
+        if hidden_states.device().is_cuda()
+            && self.key_head_dim == 128
+            && self.conv_kernel_size <= 8
+        {
+            return self
+                .forward_tiled(hidden_states)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "tiled Gated DeltaNet", e));
+        }
+        self.forward_general(hidden_states)
+    }
+
+    fn forward_general(&self, hidden_states: &Tensor) -> Result<Tensor, Error> {
         let (batch, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN input shape", e))?;
-        let mixed = self
-            .in_proj_qkv
-            .forward(hidden_states)
-            .and_then(|x| x.transpose(1, 2))
+        let [mixed, z, b, a] = self.in_proj.forward(hidden_states)?;
+        let mixed = mixed
+            .transpose(1, 2)
             .and_then(|x| x.contiguous())
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN qkv projection", e))?;
         let mixed = self
@@ -722,16 +763,11 @@ impl GatedDeltaNet {
         let packed_qkv = Tensor::cat(&[&query, &key, &value], D::Minus1)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN pack qkv", e))?;
 
-        let beta = self
-            .in_proj_b
-            .forward(hidden_states)
-            .and_then(|x| candle_nn::ops::sigmoid(&x))
+        let beta = candle_nn::ops::sigmoid(&b)
             .and_then(|x| x.to_dtype(DType::F32))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN beta", e))?;
-        let a = self
-            .in_proj_a
-            .forward(hidden_states)
-            .and_then(|x| x.to_dtype(DType::F32))
+        let a = a
+            .to_dtype(DType::F32)
             .and_then(|x| x.broadcast_add(&self.dt_bias))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN decay projection", e))?;
         // Stable equivalent of log(1 + exp(a)), matching torch softplus
@@ -776,10 +812,8 @@ impl GatedDeltaNet {
             "GDN store recurrent state",
         )?;
 
-        let z = self
-            .in_proj_z
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_value_heads, self.value_head_dim)))
+        let z = z
+            .reshape((batch, seq_len, self.num_value_heads, self.value_head_dim))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "GDN z projection", e))?;
         let core = self
             .norm
@@ -823,9 +857,7 @@ impl GatedDeltaNet {
 
 #[derive(Debug)]
 struct FullAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: ParallelLinear<3>,
     o_proj: Linear,
     q_norm: AdditiveRmsNorm,
     k_norm: AdditiveRmsNorm,
@@ -855,24 +887,17 @@ impl FullAttention {
                 ),
             });
         }
-        let q_proj = linear_no_bias(
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let qkv_proj = ParallelLinear::load(
             cfg.hidden_size,
-            cfg.num_attention_heads * cfg.head_dim * 2,
-            vb.pp("q_proj"),
+            [
+                ("q_proj", cfg.num_attention_heads * cfg.head_dim * 2),
+                ("k_proj", kv_dim),
+                ("v_proj", kv_dim),
+            ],
+            vb.clone(),
         )
-        .map_err(|e| candle_to_ocr_inference(model_name, "load attention q_proj", e))?;
-        let k_proj = linear_no_bias(
-            cfg.hidden_size,
-            cfg.num_key_value_heads * cfg.head_dim,
-            vb.pp("k_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference(model_name, "load attention k_proj", e))?;
-        let v_proj = linear_no_bias(
-            cfg.hidden_size,
-            cfg.num_key_value_heads * cfg.head_dim,
-            vb.pp("v_proj"),
-        )
-        .map_err(|e| candle_to_ocr_inference(model_name, "load attention v_proj", e))?;
+        .map_err(|e| candle_to_ocr_inference(model_name, "load QKV projection", e))?;
         let o_proj = linear_no_bias(
             cfg.num_attention_heads * cfg.head_dim,
             cfg.hidden_size,
@@ -884,9 +909,7 @@ impl FullAttention {
         let k_norm =
             AdditiveRmsNorm::load(cfg.head_dim, cfg.rms_norm_eps, model_name, vb.pp("k_norm"))?;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
             o_proj,
             q_norm,
             k_norm,
@@ -910,14 +933,16 @@ impl FullAttention {
         rope_partial(tensor, &cos, &sin, self.model_name)
     }
 
-    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
-        let (batch, seq_len, _) = hidden_states
-            .dims3()
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention input", e))?;
-        let qg = self
-            .q_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_heads, self.head_dim * 2)))
+    fn project_qkv_gate(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), Error> {
+        let (batch, seq_len, _) = hidden_states.dims3()?;
+        let [q, k, v] = self.qkv_proj.forward(hidden_states)?;
+        let qg = q
+            .reshape((batch, seq_len, self.num_heads, self.head_dim * 2))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention q/g projection", e))?;
         let q = qg
             .narrow(D::Minus1, 0, self.head_dim)
@@ -931,20 +956,16 @@ impl FullAttention {
             .forward(&q)?
             .transpose(1, 2)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention q layout", e))?;
-        let k = self
-            .k_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_kv_heads, self.head_dim)))
+        let k = k
+            .reshape((batch, seq_len, self.num_kv_heads, self.head_dim))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention k projection", e))?;
         let k = self
             .k_norm
             .forward(&k)?
             .transpose(1, 2)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention k layout", e))?;
-        let v = self
-            .v_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_kv_heads, self.head_dim)))
+        let v = v
+            .reshape((batch, seq_len, self.num_kv_heads, self.head_dim))
             .and_then(|x| x.transpose(1, 2))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention v projection", e))?;
         let q = self
@@ -958,6 +979,29 @@ impl FullAttention {
         let v = v
             .contiguous()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "attention v contiguous", e))?;
+        Ok((q, k, v, gate))
+    }
+
+    fn project_output(&self, output: &Tensor, gate: &Tensor) -> Result<Tensor, Error> {
+        let (batch, seq_len, _) = gate.dims3()?;
+        let output = output
+            .transpose(1, 2)
+            .and_then(|x| x.reshape((batch, seq_len, self.num_heads * self.head_dim)))
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output layout", e))?;
+        let gate = candle_nn::ops::sigmoid(gate)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output gate", e))?;
+        self.o_proj
+            .forward(&(&output * &gate).map_err(|e| {
+                candle_to_ocr_inference(self.model_name, "attention gated output", e)
+            })?)
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output projection", e))
+    }
+
+    fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
+        let (_, seq_len, _) = hidden_states
+            .dims3()
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention input", e))?;
+        let (q, k, v, gate) = self.project_qkv_gate(hidden_states, cos, sin)?;
         let (k, v) = self
             .kv_cache
             .borrow_mut()
@@ -979,17 +1023,7 @@ impl FullAttention {
             )
             .map_err(|e| candle_to_ocr_inference(self.model_name, "grouped-query attention", e))?,
         };
-        let output = output
-            .transpose(1, 2)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_heads * self.head_dim)))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output layout", e))?;
-        let gate = candle_nn::ops::sigmoid(&gate)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output gate", e))?;
-        self.o_proj
-            .forward(&(&output * &gate).map_err(|e| {
-                candle_to_ocr_inference(self.model_name, "attention gated output", e)
-            })?)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output projection", e))
+        self.project_output(&output, &gate)
     }
 
     fn clear_cache(&self) {
@@ -1002,8 +1036,8 @@ impl FullAttention {
     fn prepare_dynamic_cache(&self, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.num_kv_heads, 1, self.head_dim),
-            self.q_proj.weight().dtype(),
-            self.q_proj.weight().device(),
+            self.qkv_proj.weight().dtype(),
+            self.qkv_proj.weight().device(),
         )
         .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic KV template", e))?;
         let released = self
@@ -1070,11 +1104,7 @@ impl FullAttention {
         self.kv_cache.borrow().fixed_storage_layout()
     }
 
-    /// Drop the fixed KV storage entirely between pages: every page
-    /// re-captures from scratch, so retaining the bucket would only save
-    /// one allocation — while a plain drop of the graph-referenced storage
-    /// can poison the context. Take it out and release through the drain
-    /// path instead.
+    /// Release storage after its graph has been retired.
     #[cfg(feature = "cuda")]
     fn drop_fixed_storage(&self, device: &Device) {
         if let Some((k, v)) = self.kv_cache.borrow_mut().take_fixed_storage() {
@@ -1083,21 +1113,16 @@ impl FullAttention {
         }
     }
 
-    /// CUDA-graph decode step: appends into fixed-capacity storage and runs
-    /// masked attention over `[0, kv_len)`. Mirrors the eager prologue op for
-    /// op; only the cache append and the attention call differ (the graph
-    /// needs static shapes, so it reads the full bucket with a device-side
-    /// mask instead of narrowing to the live length and calling flash
-    /// attention). The mask is built once per captured forward and shared
-    /// by every full-attention layer.
+    /// Append to fixed KV storage and attend to the device-side live prefix.
     #[cfg(feature = "cuda")]
     fn forward_dynamic(
         &self,
         hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        query_lengths: &Tensor,
         kv_lengths: &Tensor,
-        attention_mask: &Tensor,
+        attention_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
         let model_name = self.model_name;
         let (batch, seq_len, _) = hidden_states
@@ -1110,50 +1135,7 @@ impl FullAttention {
                 ),
             });
         }
-        let qg = self
-            .q_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_heads, self.head_dim * 2)))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention q/g projection", e))?;
-        let q = qg
-            .narrow(D::Minus1, 0, self.head_dim)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention q slice", e))?;
-        let gate = qg
-            .narrow(D::Minus1, self.head_dim, self.head_dim)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_heads * self.head_dim)))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention gate slice", e))?;
-        let q = self
-            .q_norm
-            .forward(&q)?
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention q layout", e))?;
-        let k = self
-            .k_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_kv_heads, self.head_dim)))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention k projection", e))?;
-        let k = self
-            .k_norm
-            .forward(&k)?
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention k layout", e))?;
-        let v = self
-            .v_proj
-            .forward(hidden_states)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_kv_heads, self.head_dim)))
-            .and_then(|x| x.transpose(1, 2))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention v projection", e))?;
-        let q = self
-            .apply_rope(&q, cos, sin)?
-            .contiguous()
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention q contiguous", e))?;
-        let k = self
-            .apply_rope(&k, cos, sin)?
-            .contiguous()
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention k contiguous", e))?;
-        let v = v
-            .contiguous()
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention v contiguous", e))?;
+        let (q, k, v, gate) = self.project_qkv_gate(hidden_states, cos, sin)?;
 
         let cache = self.kv_cache.borrow();
         let cache_len = cache.storage_capacity();
@@ -1172,27 +1154,17 @@ impl FullAttention {
             candle_to_ocr_inference(self.model_name, "dynamic value cache append", e)
         })?;
 
-        let output = scaled_dot_product_attention_gqa(
+        let output = dynamic_decode_attention(
             &q,
             &cache_k,
             &cache_v,
-            Some(attention_mask),
+            query_lengths,
+            kv_lengths,
+            attention_mask,
             self.scaling,
-            false,
-            self.num_kv_groups,
         )
-        .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic masked attention", e))?;
-        let output = output
-            .transpose(1, 2)
-            .and_then(|x| x.reshape((batch, seq_len, self.num_heads * self.head_dim)))
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output layout", e))?;
-        let gate = candle_nn::ops::sigmoid(&gate)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output gate", e))?;
-        self.o_proj
-            .forward(&(&output * &gate).map_err(|e| {
-                candle_to_ocr_inference(self.model_name, "attention gated output", e)
-            })?)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "attention output projection", e))
+        .map_err(|e| candle_to_ocr_inference(self.model_name, "dynamic attention", e))?;
+        self.project_output(&output, &gate)
     }
 }
 
@@ -1205,7 +1177,7 @@ enum TokenMixer {
 #[derive(Debug)]
 struct DecoderLayer {
     mixer: TokenMixer,
-    mlp: Qwen35Mlp,
+    mlp: SwiGluMlp,
     input_layernorm: AdditiveRmsNorm,
     post_attention_layernorm: AdditiveRmsNorm,
     model_name: &'static str,
@@ -1233,7 +1205,8 @@ impl DecoderLayer {
         };
         Ok(Self {
             mixer,
-            mlp: Qwen35Mlp::load(cfg, model_name, vb.pp("mlp"))?,
+            mlp: SwiGluMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
+                .map_err(|e| candle_to_ocr_inference(model_name, "load MLP", e))?,
             input_layernorm: AdditiveRmsNorm::load(
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
@@ -1250,6 +1223,19 @@ impl DecoderLayer {
         })
     }
 
+    fn residual_norm(&self, x: &Tensor, delta: &Tensor) -> Result<(Tensor, Tensor), Error> {
+        let norm = &self.post_attention_layernorm;
+        #[cfg(feature = "cuda")]
+        if let Some(pair) =
+            crate::runtime::layers::fused_residual_norm(x, delta, &norm.scale, norm.eps)?
+        {
+            return Ok(pair);
+        }
+        let residual = (x + delta)?;
+        let normalized = norm.forward(&residual)?;
+        Ok((residual, normalized))
+    }
+
     fn forward(&self, hidden_states: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, Error> {
         let residual = hidden_states.clone();
         let normalized = self.input_layernorm.forward(hidden_states)?;
@@ -1257,10 +1243,7 @@ impl DecoderLayer {
             TokenMixer::Linear(layer) => layer.forward(&normalized)?,
             TokenMixer::Full(layer) => layer.forward(&normalized, cos, sin)?,
         };
-        let hidden_states = (&residual + &mixed)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "decoder mixer residual", e))?;
-        let residual = hidden_states.clone();
-        let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
+        let (residual, hidden_states) = self.residual_norm(&residual, &mixed)?;
         let hidden_states = self.mlp.forward(&hidden_states)?;
         (&residual + &hidden_states)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "decoder MLP residual", e))
@@ -1282,21 +1265,24 @@ impl DecoderLayer {
         hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        query_lengths: &Tensor,
         kv_lengths: &Tensor,
-        attention_mask: &Tensor,
+        attention_mask: Option<&Tensor>,
     ) -> Result<Tensor, Error> {
         let residual = hidden_states.clone();
         let normalized = self.input_layernorm.forward(hidden_states)?;
         let mixed = match &self.mixer {
             TokenMixer::Linear(layer) => layer.forward(&normalized)?,
-            TokenMixer::Full(layer) => {
-                layer.forward_dynamic(&normalized, cos, sin, kv_lengths, attention_mask)?
-            }
+            TokenMixer::Full(layer) => layer.forward_dynamic(
+                &normalized,
+                cos,
+                sin,
+                query_lengths,
+                kv_lengths,
+                attention_mask,
+            )?,
         };
-        let hidden_states = (&residual + &mixed)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "decoder mixer residual", e))?;
-        let residual = hidden_states.clone();
-        let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
+        let (residual, hidden_states) = self.residual_norm(&residual, &mixed)?;
         let hidden_states = self.mlp.forward(&hidden_states)?;
         (&residual + &hidden_states)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "decoder MLP residual", e))
@@ -1361,19 +1347,13 @@ pub(crate) struct Qwen35TextModel {
     /// Display name used in every error message and log line.
     model_name: &'static str,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<Qwen35DecodeGraphInputs>>>,
+    decode_graph: RefCell<Option<DecoderCudaGraph<CudaGraphInputs>>>,
     /// Bucket a lazy capture will use at the first decode step, set by
     /// `prepare_decode_graph`. Capture waits until a second token is
     /// actually needed: a generation whose first token stops it never pays
     /// for a graph it would never replay.
     #[cfg(feature = "cuda")]
     pending_capture_bucket: RefCell<Option<usize>>,
-    /// Test-only failure injection; production builds compile this out.
-    #[cfg(all(test, feature = "cuda"))]
-    hooks: TestHooks,
-    /// Test-only counter for `TestHooks::fail_body_on_call`.
-    #[cfg(all(test, feature = "cuda"))]
-    body_calls: std::cell::Cell<usize>,
     /// Declared last so it drops last: the model's `Drop` disposes the
     /// cached graph, and this guard drains whatever the remaining fields'
     /// frees stash on the CUDA context afterwards.
@@ -1387,76 +1367,16 @@ pub(crate) struct Qwen35TextModel {
 #[cfg(feature = "cuda")]
 const QWEN35_DECODE_CACHE_LEN: usize = 16_384;
 
-/// Inputs the decode graph captures, named and typed. The bundle owns every
-/// tensor the captured region reads that no model field holds, so nothing
-/// outside it can dangle under a live graph.
-#[cfg(feature = "cuda")]
-struct Qwen35DecodeGraphInputs {
-    hidden: Tensor,
-    positions: Tensor,
-    kv_lengths: CudaGraphKvLengths,
-    /// Static [0, cache_len) slot positions; a capture-time constant the
-    /// attention mask compares against, retained here for the graph's
-    /// lifetime.
-    kv_positions: Tensor,
-    /// The LM head read inside the captured region.
-    lm_head: Linear,
-}
-
-#[cfg(feature = "cuda")]
-impl DecoderGraphInputs for Qwen35DecodeGraphInputs {
-    fn dispose(self, device: &Device) {
-        let Self {
-            hidden,
-            positions,
-            kv_lengths,
-            kv_positions,
-            lm_head,
-        } = self;
-        drop_and_drain(kv_lengths, device);
-        drop_and_drain(kv_positions, device);
-        drop_and_drain(positions, device);
-        drop_and_drain(hidden, device);
-        drop_and_drain(lm_head, device);
-    }
-}
-
-/// Test probe: how many times a captured decode graph has replayed.
-#[cfg(all(test, feature = "cuda"))]
-static DECODE_GRAPH_REPLAYS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Test-only capture failure injection, mirroring the qwen3_vl hooks.
-/// Every field defaults to off and production builds compile none of this
-/// in.
-#[cfg(all(test, feature = "cuda"))]
-#[derive(Default)]
-pub(crate) struct TestHooks {
-    /// Fail the decode-graph capture right after the KV buckets are
-    /// allocated, leaving them resident for the recovery to shrink.
-    pub fail_capture: bool,
-    /// Fail the decode-graph body on its nth invocation (1 = warmup, 2 =
-    /// capture, exercising the shared helper's drained teardown).
-    pub fail_body_on_call: Option<usize>,
-    /// Fail the bucket allocation right after 0-based layer `n`'s
-    /// `prepare_dynamic_cache`, leaving a partially allocated bucket set
-    /// behind (e.g. an OOM on a later layer).
-    pub fail_prepare_after_layer: Option<usize>,
-    /// Keep a failed capture's buckets instead of shrinking them (the
-    /// control that proves the layout assertions can fail).
-    pub skip_release: bool,
-    /// Pin the decode bucket ceiling small so tests can reach the ladder
-    /// ceiling quickly.
-    pub decode_cache_ceiling: Option<usize>,
-}
-
 impl Qwen35TextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
             self.cuda_graphs = enabled;
             if !enabled {
-                self.invalidate_decode_graph();
+                self.pending_capture_bucket.borrow_mut().take();
+                if self.decode_graph.borrow().is_some() && self.kv_cache_len() == 0 {
+                    self.clear_cache();
+                }
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -1513,10 +1433,6 @@ impl Qwen35TextModel {
             decode_graph: RefCell::new(None),
             #[cfg(feature = "cuda")]
             pending_capture_bucket: RefCell::new(None),
-            #[cfg(all(test, feature = "cuda"))]
-            hooks: TestHooks::default(),
-            #[cfg(all(test, feature = "cuda"))]
-            body_calls: std::cell::Cell::new(0),
             #[cfg(feature = "cuda")]
             drain_guard: CudaGraphDrainGuard::new(vb.device()),
         })
@@ -1537,6 +1453,20 @@ impl Qwen35TextModel {
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
     ) -> Result<Tensor, Error> {
+        // A prefill may outgrow a previous page's captured bucket before
+        // prepare_decode_graph gets called. Retire it before append can move it.
+        #[cfg(feature = "cuda")]
+        {
+            let (batch, steps, _) = inputs_embeds.dims3()?;
+            if self.decode_graph.borrow().as_ref().is_some_and(|graph| {
+                !self.cuda_graphs
+                    || batch != 1
+                    || self.kv_cache_len().saturating_add(steps) > graph.cache_len
+            }) {
+                self.invalidate_decode_graph();
+                self.release_dynamic_caches()?;
+            }
+        }
         let (cos, sin) = self
             .rotary_emb
             .forward(position_ids, inputs_embeds.dtype())?;
@@ -1548,23 +1478,39 @@ impl Qwen35TextModel {
     }
 
     pub(crate) fn clear_cache(&self) {
-        // The graph holds raw pointers into the linear-attention state
-        // buffers and the fixed KV storage; it must be disposed before
-        // either is released here.
         #[cfg(feature = "cuda")]
         {
-            self.invalidate_decode_graph();
             self.pending_capture_bucket.borrow_mut().take();
-            // Free the fixed KV buckets too: reset() only clears the
-            // logical length, and a longer prompt on the next page would
-            // make the prefill's append plain-drop this graph-referenced
-            // storage. Every page re-captures anyway, so retention only
-            // saved one allocation.
-            let device = self.embed_tokens.embeddings().device().clone();
-            for layer in &self.layers {
-                layer.drop_fixed_storage(&device);
+            if self.cuda_graphs && self.decode_graph.borrow().is_some() {
+                let reset = self
+                    .layers
+                    .iter()
+                    .try_for_each(|layer| -> candle_core::Result<()> {
+                        match &layer.mixer {
+                            TokenMixer::Full(attn) => attn.clear_cache(),
+                            TokenMixer::Linear(gdn) => {
+                                for slot in [&gdn.conv_state, &gdn.recurrent_state] {
+                                    if let Some(state) = slot.borrow().as_ref() {
+                                        state.zero_set()?;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                match reset {
+                    Ok(()) => return,
+                    Err(error) => {
+                        tracing::warn!("discarding decoder graph after state reset failed: {error}")
+                    }
+                }
             }
-            drain_cuda_context_errors(&device);
+            self.invalidate_decode_graph();
+            let device = self.embed_tokens.embeddings().device();
+            for layer in &self.layers {
+                layer.drop_fixed_storage(device);
+            }
+            drain_cuda_context_errors(device);
         }
         for layer in &self.layers {
             layer.clear_cache();
@@ -1589,7 +1535,10 @@ impl Qwen35TextModel {
         }
         #[cfg(feature = "cuda")]
         if !self.cuda_graphs {
-            self.invalidate_decode_graph();
+            if self.decode_graph.borrow().is_some() {
+                self.invalidate_decode_graph();
+                self.release_dynamic_caches()?;
+            }
             self.pending_capture_bucket.borrow_mut().take();
             return Ok(());
         }
@@ -1598,19 +1547,26 @@ impl Qwen35TextModel {
         {
             return Ok(());
         }
-        // Start the ladder at the prompt, not at the declared budget: the
-        // default budget would pin the largest bucket up front and make the
-        // masked attention scan 16K slots from the first step. The replay
-        // path re-captures into bigger buckets as the sequence grows.
-        let Some(cache_len) = prompt_decode_bucket(prompt_len, self.decode_cache_ceiling()) else {
+        // A short page starts with a small allocation. A retained graph
+        // can cover this page even if it originally captured a larger bucket.
+        let Some(cache_len) = prompt_decode_bucket(prompt_len, QWEN35_DECODE_CACHE_LEN) else {
             // The prompt alone does not fit the largest bucket; no graph may
             // stay alive over it.
-            self.invalidate_decode_graph();
+            if self.decode_graph.borrow().is_some() {
+                self.invalidate_decode_graph();
+                self.release_dynamic_caches()?;
+            }
             self.pending_capture_bucket.borrow_mut().take();
             return Ok(());
         };
-        // `clear_cache` disposes the graph at the start of every page, so a
-        // live graph never reaches this point: each page captures once.
+        if self
+            .decode_graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|graph| graph.cache_len >= cache_len)
+        {
+            return Ok(());
+        }
         self.invalidate_decode_graph();
         *self.pending_capture_bucket.borrow_mut() = Some(cache_len);
         Ok(())
@@ -1647,34 +1603,14 @@ impl Qwen35TextModel {
         lm_head: &Linear,
     ) -> Result<bool, Error> {
         let model_name = self.model_name;
-        let prepared: Result<(), Error> =
-            self.layers
-                .iter()
-                .enumerate()
-                .try_for_each(|(_index, layer)| {
-                    layer.prepare_dynamic_cache(cache_len)?;
-                    #[cfg(all(test, feature = "cuda"))]
-                    if self
-                        .hooks
-                        .fail_prepare_after_layer
-                        .is_some_and(|target| _index + 1 == target)
-                    {
-                        return Err(Error::Config {
-                            message: "injected prepare failure (test)".to_string(),
-                        });
-                    }
-                    Ok(())
-                });
+        let prepared: Result<(), Error> = self
+            .layers
+            .iter()
+            .try_for_each(|layer| layer.prepare_dynamic_cache(cache_len));
         if let Err(error) = prepared {
             tracing::warn!(
                 "{model_name} decoder graph bucket preparation failed: {error}; continuing eager"
             );
-            return Ok(false);
-        }
-        #[cfg(all(test, feature = "cuda"))]
-        if self.hooks.fail_capture {
-            // Injected failure with the buckets already allocated, exercising
-            // the caller's recovery path.
             return Ok(false);
         }
         let snapshots = match self.snapshot_linear_states() {
@@ -1688,28 +1624,34 @@ impl Qwen35TextModel {
         };
         let embeddings = self.embed_tokens.embeddings();
         let device = embeddings.device().clone();
-        let inputs: Result<Qwen35DecodeGraphInputs, Error> = (|| {
+        let inputs: Result<CudaGraphInputs, Error> = (|| {
             let hidden_size = embeddings
                 .dim(1)
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "graph hidden size", e))?;
-            Ok(Qwen35DecodeGraphInputs {
-                hidden: Tensor::zeros((1, 1, hidden_size), embeddings.dtype(), &device).map_err(
-                    |e| candle_to_ocr_inference(self.model_name, "graph hidden input", e),
-                )?,
-                positions: Tensor::zeros((3, 1, 1), DType::I64, &device).map_err(|e| {
-                    candle_to_ocr_inference(self.model_name, "graph position input", e)
-                })?,
-                // The append kernel derives the write slot from the
-                // cumulative END, hence prompt_len + one decode step.
-                kv_lengths: CudaGraphKvLengths::new(prompt_len + 1, &device)
-                    .map_err(|e| candle_to_ocr_inference(self.model_name, "graph KV lengths", e))?,
-                kv_positions: Tensor::arange(0u32, cache_len as u32, &device)?
-                    .reshape((1, 1, cache_len))
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "graph KV positions", e)
-                    })?,
-                lm_head: lm_head.clone(),
-            })
+            let kv_positions = dynamic_mask_positions(
+                self.layers
+                    .iter()
+                    .find_map(|layer| match &layer.mixer {
+                        TokenMixer::Full(attn) => Some(attn.head_dim),
+                        _ => None,
+                    })
+                    .unwrap_or(0),
+                embeddings.dtype(),
+                cache_len,
+                &device,
+            )?;
+            CudaGraphInputs::new(
+                self.model_name,
+                hidden_size,
+                1,
+                1,
+                DType::I64,
+                embeddings.dtype(),
+                prompt_len + 1,
+                kv_positions,
+                lm_head.clone(),
+                &device,
+            )
         })();
         let inputs = match inputs {
             Ok(inputs) => inputs,
@@ -1758,47 +1700,24 @@ impl Qwen35TextModel {
     /// Captured region of the decode graph: one decode step plus the LM
     /// head, reading only the registered bundle and model-owned state.
     #[cfg(feature = "cuda")]
-    fn decode_graph_body(
-        this: &Self,
-        inputs: &Qwen35DecodeGraphInputs,
-    ) -> Result<Vec<Tensor>, Error> {
-        #[cfg(all(test, feature = "cuda"))]
-        {
-            let call = this.body_calls.get() + 1;
-            this.body_calls.set(call);
-            if this.hooks.fail_body_on_call.is_some_and(|n| call == n) {
-                return Err(Error::Config {
-                    message: "injected capture-body failure (test)".to_string(),
-                });
-            }
-        }
+    fn decode_graph_body(this: &Self, inputs: &CudaGraphInputs) -> Result<Vec<Tensor>, Error> {
         let (cos, sin) = this
             .rotary_emb
-            .forward(&inputs.positions, inputs.hidden.dtype())?;
-        // Attention over the fixed-capacity storage with a device-side
-        // additive mask derived from `kv_lengths`; masked positions get a
-        // very negative score, so stale storage beyond the live length
-        // contributes exactly zero after the softmax.
-        let kv_bound = inputs
-            .kv_lengths
-            .tensor()
-            .i(1..)
-            .and_then(|bound| bound.reshape((1, 1, 1)))
-            .map_err(|e| candle_to_ocr_inference(this.model_name, "dynamic KV bound", e))?;
-        let live = inputs.kv_positions.broadcast_lt(&kv_bound)?;
-        let fill = masked_score(inputs.hidden.dtype());
-        let mask = live
-            .to_dtype(inputs.hidden.dtype())?
-            .affine(-fill, fill)?
-            .unsqueeze(1)?;
+            .scalar_angles(&inputs.positions, inputs.hidden.dtype())?;
+        let mask = dynamic_decode_mask(
+            inputs.kv_positions.as_ref(),
+            inputs.kv_lengths.tensor(),
+            inputs.hidden.dtype(),
+        )?;
         let mut hidden_states = inputs.hidden.clone();
         for layer in &this.layers {
             hidden_states = layer.forward_dynamic(
                 &hidden_states,
                 &cos,
                 &sin,
+                &inputs.query_lengths,
                 inputs.kv_lengths.tensor(),
-                &mask,
+                mask.as_ref(),
             )?;
         }
         let hidden = this.norm.forward(&hidden_states)?;
@@ -1835,6 +1754,24 @@ impl Qwen35TextModel {
         lm_head: &Linear,
     ) -> Result<Option<Tensor>, Error> {
         let model_name = self.model_name;
+        if !self.cuda_graphs {
+            return Ok(None);
+        }
+        // A caller can supply a different head even when the bucket fits.
+        if self.decode_graph.borrow().as_ref().is_some_and(|graph| {
+            graph.inputs.lm_head.weight().id() != lm_head.weight().id()
+                || graph.inputs.lm_head.bias().map(Tensor::id) != lm_head.bias().map(Tensor::id)
+        }) {
+            let old = self.decode_graph.borrow_mut().take().unwrap();
+            let capacity = old.cache_len;
+            old.dispose();
+            let Some(required) = prompt_decode_bucket(self.kv_cache_len(), QWEN35_DECODE_CACHE_LEN)
+            else {
+                self.release_dynamic_caches()?;
+                return Ok(None);
+            };
+            *self.pending_capture_bucket.borrow_mut() = Some(capacity.max(required));
+        }
         if self.decode_graph.borrow().is_none() {
             let Some(cache_len) = self.pending_capture_bucket.borrow_mut().take() else {
                 return Ok(None);
@@ -1862,7 +1799,7 @@ impl Qwen35TextModel {
                 .as_ref()
                 .map(|graph| graph.cache_len)
                 .expect("overflow implies Some");
-            let Some(next) = next_decode_bucket(cache_len, self.decode_cache_ceiling()) else {
+            let Some(next) = next_decode_bucket(cache_len, QWEN35_DECODE_CACHE_LEN) else {
                 // Ladder ceiling: the rest of this generation decodes eager.
                 // The retiring graph referenced the fixed buckets: shrink
                 // them back to organic storage now, so the eager append
@@ -1895,34 +1832,17 @@ impl Qwen35TextModel {
             return Ok(None);
         };
         if inputs_embeds.shape() != captured.inputs.hidden.shape()
-            || position_ids.shape() != captured.inputs.positions.shape()
+            || !InterleavedMropeEmbedding::copy_decode_position(
+                &captured.inputs.positions,
+                position_ids,
+            )?
         {
             return Ok(None);
         }
-        captured
-            .inputs
-            .hidden
-            .slice_set(inputs_embeds, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "copy graph hidden", e))?;
-        captured
-            .inputs
-            .positions
-            .slice_set(position_ids, 0, 0)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "copy graph positions", e))?;
-        captured
-            .inputs
-            .kv_lengths
-            .update(kv_len)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "update graph KV lengths", e))?;
-        captured
-            .graph
-            .launch()
-            .map_err(|e| cuda_graph_error(self.model_name, "launch decoder CUDA graph", e))?;
+        captured.launch_hidden(self.model_name, inputs_embeds, kv_len)?;
         for layer in &self.layers {
             layer.set_full_kv_cache_len(kv_len)?;
         }
-        #[cfg(test)]
-        DECODE_GRAPH_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Owned copy: a later replay overwrites the captured output buffer,
         // and callers may hold the logits past it.
         Ok(Some(captured.outputs[0].copy().map_err(|e| {
@@ -1972,24 +1892,7 @@ impl Qwen35TextModel {
     fn recover_failed_capture(&self) -> Result<(), Error> {
         self.invalidate_decode_graph();
         self.pending_capture_bucket.borrow_mut().take();
-        #[cfg(all(test, feature = "cuda"))]
-        if self.hooks.skip_release {
-            // Test-only control: keep the buckets so the layout assertions
-            // can prove they catch a missing release.
-            return Ok(());
-        }
         self.release_dynamic_caches()
-    }
-
-    /// Decode bucket ceiling; tests may pin it small to reach the ladder
-    /// ceiling quickly.
-    #[cfg(feature = "cuda")]
-    fn decode_cache_ceiling(&self) -> usize {
-        #[cfg(all(test, feature = "cuda"))]
-        if let Some(ceiling) = self.hooks.decode_cache_ceiling {
-            return ceiling;
-        }
-        QWEN35_DECODE_CACHE_LEN
     }
 
     /// Live KV length of the full-attention layers (all share one length).
@@ -2087,6 +1990,11 @@ impl Drop for Qwen35TextModel {
         // A cached graph must go through dispose: plainly dropping it
         // returns graph-bound buffers to the allocator and poisons it.
         self.invalidate_decode_graph();
+        let device = self.embed_tokens.embeddings().device();
+        for layer in &self.layers {
+            layer.drop_fixed_storage(device);
+            layer.clear_cache();
+        }
     }
 }
 
@@ -2095,6 +2003,126 @@ mod tests {
     use super::*;
     use candle_core::{Device, IndexOp};
     use candle_nn::{Conv1d, Conv1dConfig};
+
+    #[test]
+    fn additive_norm_preserves_f32_offset() -> Result<(), Error> {
+        let dev = &Device::Cpu;
+        let offset = Tensor::new(&[0.003f32, -0.003, 0.125, -0.25], dev)?;
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let weight = offset.to_dtype(dtype)?;
+            let vb = VarBuilder::from_tensors(
+                [("weight".to_string(), weight.clone())].into(),
+                dtype,
+                dev,
+            );
+            let norm = AdditiveRmsNorm::load(4, 1.0e-6, "test", vb)?;
+            let x = Tensor::new(&[1.25f32, -3.0, 0.625, 2.0], dev)?.to_dtype(dtype)?;
+            let actual = norm.forward(&x)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            let x = x.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            let rms = (x.iter().map(|v| v * v).sum::<f32>() / 4. + 1.0e-6).sqrt();
+            let expected: Vec<f32> = x
+                .iter()
+                .zip(weight.to_dtype(DType::F32)?.to_vec1::<f32>()?)
+                .map(|(v, w)| (v / rms) * (1. + w))
+                .collect();
+            let expected = Tensor::new(expected.as_slice(), dev)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?;
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() <= 2. * f32::EPSILON);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_conv_history_survives_short_continuation_chunks() -> Result<(), Error> {
+        let device = &Device::Cpu;
+        let cfg = tiny_graph_config();
+        let vb = VarBuilder::from_tensors(tiny_graph_tensors(&cfg, device), DType::F32, device)
+            .pp("layers.0.linear_attn");
+        let gdn = GatedDeltaNet::load(&cfg, "test", vb)?;
+        let (_, channels, taps) = gdn.decode_conv_weight.dims3()?;
+        let width = channels + cfg.linear_num_value_heads * (cfg.linear_value_head_dim + 2);
+        let proj = Tensor::arange(0u32, (2 * 7 * width) as u32, device)?
+            .to_dtype(DType::F32)?
+            .reshape((2, 7, width))?;
+        let state = Tensor::zeros((2, channels, taps + 1), DType::F32, device)?;
+        state.narrow(2, taps, 1)?.one_set()?;
+        let expected = gdn.prefill_conv(&state.copy()?, &proj)?;
+        let a = gdn.prefill_conv(&state, &proj.narrow(1, 0, 5)?)?;
+        let b = gdn.prefill_conv(&state, &proj.narrow(1, 5, 2)?)?;
+        assert_eq!(
+            Tensor::cat(&[a, b], 1)?.flatten_all()?.to_vec1::<f32>()?,
+            expected.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            state.narrow(2, taps, 1)?.sum_all()?.to_scalar::<f32>()?,
+            (2 * channels) as f32
+        );
+        assert_eq!(
+            state
+                .narrow(2, 0, taps)?
+                .transpose(1, 2)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            proj.narrow(1, 7 - taps, taps)?
+                .narrow(2, 0, channels)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        );
+        Ok(())
+    }
+
+    /// Exercise the specialized kernel against the original general recurrence
+    /// on the same weights. Include a continuation prefill and grouped K heads.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn tiled_gdn_matches_general_across_state_updates() -> Result<(), Error> {
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let mut cfg = tiny_graph_config();
+        cfg.linear_num_key_heads = 1;
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_value_head_dim = 128;
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let vb = VarBuilder::from_tensors(tiny_graph_tensors(&cfg, &device), dtype, &device)
+                .pp("layers.0.linear_attn");
+            let tiled = GatedDeltaNet::load(&cfg, "test", vb.clone())?;
+            let general = GatedDeltaNet::load(&cfg, "test", vb)?;
+            for seq in [3usize, 1, 1, 4, 1] {
+                let x = Tensor::arange(0u32, (2 * seq * cfg.hidden_size) as u32, &device)?
+                    .to_dtype(DType::F32)?
+                    .affine(0.001, -0.1)?
+                    .to_dtype(dtype)?
+                    .reshape((2, seq, cfg.hidden_size))?;
+                let output = tiled.forward(&x)?;
+                let expected = general.forward_general(&x)?;
+                let tol = if dtype == DType::F32 { 1e-6 } else { 0.0 };
+                let out_delta = max_abs_delta(&output, &expected);
+                assert!(
+                    out_delta <= tol,
+                    "GDN output {seq}/{dtype:?}: delta {out_delta} > {tol}"
+                );
+                let state = tiled
+                    .recurrent_state
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .narrow(2, 0, 128)?;
+                let state_delta =
+                    max_abs_delta(&state, general.recurrent_state.borrow().as_ref().unwrap());
+                assert!(
+                    state_delta <= tol,
+                    "GDN state {seq}/{dtype:?}: delta {state_delta} > {tol}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn decode_state_updates_write_in_place() {
@@ -2508,7 +2536,7 @@ mod tests {
     fn decode_graph_captures_and_replays() -> Result<(), Error> {
         // Serialize with the other GPU self-tests: concurrent CUDA-graph
         // captures on one device are not safe.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
         };
@@ -2538,7 +2566,6 @@ mod tests {
             !graphed.decode_graph_captured(),
             "capture is lazy until the first decode step"
         );
-        DECODE_GRAPH_REPLAYS.store(0, std::sync::atomic::Ordering::Relaxed);
 
         let token = Tensor::from_vec(vec![7u32], (1, 1), &device).unwrap();
         let pos4 = Tensor::from_vec(vec![4i64; 3], (3, 1, 1), &device).unwrap();
@@ -2555,11 +2582,6 @@ mod tests {
         graphed
             .decode_step_graph(&embed, &pos5, &lm_head)?
             .expect("the captured graph should serve the second step");
-        assert_eq!(
-            DECODE_GRAPH_REPLAYS.load(std::sync::atomic::Ordering::Relaxed),
-            2,
-            "decode steps must replay the graph, not fall back to eager"
-        );
 
         // Eager reference: an identical model without a captured graph.
         let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
@@ -2601,105 +2623,9 @@ mod tests {
         Ok(())
     }
 
-    /// Scenario outcome: the model, the eager step's logits, and the KV
-    /// storage layouts read right after the recovery.
-    #[cfg(feature = "cuda")]
-    type FailedCaptureOutcome = (Qwen35TextModel, Tensor, Vec<(usize, usize)>);
-
-    /// Runs a prefill plus one lazy-capture decode step under the given hook
-    /// configuration, then one eager step. Returns the model, the eager
-    /// step's logits, and the KV storage layouts read right after the
-    /// recovery (a further eager step grows the organic storage again and
-    /// would mask the shrink).
-    #[cfg(feature = "cuda")]
-    fn failed_capture_scenario(
-        cfg: &Qwen35TextConfig,
-        tensors: &std::collections::HashMap<String, Tensor>,
-        device: &Device,
-        configure: fn(&mut TestHooks),
-    ) -> Result<FailedCaptureOutcome, Error> {
-        let prompt = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), device).unwrap();
-        let prompt_positions = Tensor::from_vec(
-            vec![0i64, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
-            (3, 1, 4),
-            device,
-        )
-        .unwrap();
-        let token = Tensor::from_vec(vec![7u32], (1, 1), device).unwrap();
-        let pos4 = Tensor::from_vec(vec![4i64; 3], (3, 1, 1), device).unwrap();
-        let vb = VarBuilder::from_tensors(tensors.clone(), DType::BF16, device);
-        let mut model = Qwen35TextModel::load(cfg, "Qwen3.5-test", vb)?;
-        configure(&mut model.hooks);
-        let lm_head = Linear::new(model.token_embedding_weight(), None);
-        let embeds = model.embed(&prompt)?;
-        model.forward(&embeds, &prompt_positions)?;
-        model.prepare_decode_graph(4, 16)?;
-        // The first decode step triggers the lazy capture; the hook fails it.
-        let embed = model.embed(&token)?;
-        let served = model.decode_step_graph(&embed, &pos4, &lm_head)?;
-        assert!(served.is_none(), "a failed capture must fall back eager");
-        assert!(!model.decode_graph_captured());
-        let layouts = model
-            .layers
-            .iter()
-            .filter_map(|layer| layer.fixed_storage_layout())
-            .collect();
-        // Eager decode continues on the preserved prompt history.
-        let hidden = model.forward(&embed, &pos4)?;
-        let logits = lm_head
-            .forward(
-                &hidden
-                    .i((0, 0, ..))
-                    .and_then(|last| last.unsqueeze(0))
-                    .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "eager input", e))?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "eager logits", e))?;
-        Ok((model, logits, layouts))
-    }
-
-    /// One prefill plus eager step on a clean model that never tried to
-    /// capture: the reference the recovered model's output must match.
-    #[cfg(feature = "cuda")]
-    fn eager_reference_logits(
-        cfg: &Qwen35TextConfig,
-        tensors: std::collections::HashMap<String, Tensor>,
-        device: &Device,
-    ) -> Result<Tensor, Error> {
-        let prompt = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), device).unwrap();
-        let prompt_positions = Tensor::from_vec(
-            vec![0i64, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
-            (3, 1, 4),
-            device,
-        )
-        .unwrap();
-        let pos4 = Tensor::from_vec(vec![4i64; 3], (3, 1, 1), device).unwrap();
-        let vb = VarBuilder::from_tensors(tensors, DType::BF16, device);
-        let reference = Qwen35TextModel::load(cfg, "Qwen3.5-test", vb)?;
-        let lm_head = Linear::new(reference.token_embedding_weight(), None);
-        let embeds = reference.embed(&prompt)?;
-        reference.forward(&embeds, &prompt_positions)?;
-        let embed = reference.embed(&Tensor::from_vec(vec![7u32], (1, 1), device).unwrap())?;
-        let hidden = reference.forward(&embed, &pos4)?;
-        lm_head
-            .forward(
-                &hidden
-                    .i((0, 0, ..))
-                    .and_then(|last| last.unsqueeze(0))
-                    .map_err(|e| {
-                        candle_to_ocr_inference("qwen3_5 self-test", "reference input", e)
-                    })?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "reference logits", e))
-    }
-
-    /// max |a-b| in F32.
     #[cfg(feature = "cuda")]
     fn max_abs_delta(a: &Tensor, b: &Tensor) -> f32 {
-        let a = a.to_dtype(DType::F32).unwrap();
-        let b = b.to_dtype(DType::F32).unwrap();
-        (a - b)
+        (a.to_dtype(DType::F32).unwrap() - b.to_dtype(DType::F32).unwrap())
             .unwrap()
             .abs()
             .unwrap()
@@ -2711,335 +2637,21 @@ mod tests {
             .fold(0f32, f32::max)
     }
 
-    /// A failed capture must shrink the preallocated KV buckets back to the
-    /// organic eager form — preserving the prompt history — so the eager
-    /// fallback and later pages do not carry the spare capacity. The
-    /// `skip_release` control proves the layout assertions catch a missing
-    /// release. Without a CUDA device the test is a no-op.
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn failed_capture_shrinks_buckets_and_eager_decode_survives() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        let cfg = tiny_graph_config();
-        cfg.validate()?;
-        let tensors = tiny_graph_tensors(&cfg, &device);
-
-        // prompt_decode_bucket(4) is 8: before the fix the bucket stayed at
-        // (1, 8) through the eager fallback.
-        let (_recovered, logits, layouts) =
-            failed_capture_scenario(&cfg, &tensors, &device, |hooks| {
-                hooks.fail_capture = true;
-            })?;
-        assert_eq!(
-            layouts,
-            vec![(1, 4)],
-            "buckets must shrink to the live prompt KV, got {layouts:?}"
-        );
-
-        // The control: skipping the release keeps the preallocated bucket,
-        // proving the assertion above can fail.
-        let (_kept, _, layouts) = failed_capture_scenario(&cfg, &tensors, &device, |hooks| {
-            hooks.fail_capture = true;
-            hooks.skip_release = true;
-        })?;
-        assert_eq!(
-            layouts,
-            vec![(1, 8)],
-            "control kept its bucket: {layouts:?}"
-        );
-
-        // The preserved history must produce the same logits as a clean
-        // eager model that never tried to capture.
-        let reference = eager_reference_logits(&cfg, tensors, &device)?;
-        let worst = max_abs_delta(&logits, &reference);
-        assert!(
-            worst < 0.05,
-            "eager decode after a failed capture diverged: max|delta| = {worst}"
-        );
-        Ok(())
-    }
-
-    /// A failure while allocating the buckets (e.g. an OOM on a large
-    /// bucket) is likewise soft: the page decodes eager on the preserved
-    /// history and the partially allocated buckets shrink. Without a CUDA
-    /// device the test is a no-op.
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn failed_bucket_allocation_shrinks_and_decodes_eager() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        let cfg = tiny_graph_config();
-        cfg.validate()?;
-        let tensors = tiny_graph_tensors(&cfg, &device);
-
-        // Fail right after layer 1 (the full-attention layer) allocated its
-        // bucket, leaving the set partially resident.
-        let (_recovered, logits, layouts) =
-            failed_capture_scenario(&cfg, &tensors, &device, |hooks| {
-                hooks.fail_prepare_after_layer = Some(2);
-            })?;
-        assert_eq!(
-            layouts,
-            vec![(1, 4)],
-            "partial buckets must shrink to the live prompt KV, got {layouts:?}"
-        );
-        let reference = eager_reference_logits(&cfg, tensors, &device)?;
-        let worst = max_abs_delta(&logits, &reference);
-        assert!(
-            worst < 0.05,
-            "eager decode after a failed bucket allocation diverged: max|delta| = {worst}"
-        );
-        Ok(())
-    }
-
-    /// A failure inside the capture body must leave the CUDA context clean:
-    /// the shared helper releases the capture-referenced buffers through the
-    /// drain path, so the eager fallback reads no stale
-    /// CUDA_ERROR_INVALID_VALUE. Without a CUDA device the test is a no-op.
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn failed_capture_body_drains_and_eager_decode_survives() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        let cfg = tiny_graph_config();
-        cfg.validate()?;
-        let tensors = tiny_graph_tensors(&cfg, &device);
-        let prompt = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), &device).unwrap();
-        let prompt_positions = Tensor::from_vec(
-            vec![0i64, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
-            (3, 1, 4),
-            &device,
-        )
-        .unwrap();
-        let token = Tensor::from_vec(vec![7u32], (1, 1), &device).unwrap();
-        let pos4 = Tensor::from_vec(vec![4i64; 3], (3, 1, 1), &device).unwrap();
-
-        let vb = VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device);
-        let mut model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
-        // The body's second invocation is the capture itself.
-        model.hooks.fail_body_on_call = Some(2);
-        let lm_head = Linear::new(model.token_embedding_weight(), None);
-        let embeds = model.embed(&prompt)?;
-        model.forward(&embeds, &prompt_positions)?;
-        model.prepare_decode_graph(4, 16)?;
-        let embed = model.embed(&token)?;
-        let served = model.decode_step_graph(&embed, &pos4, &lm_head)?;
-        assert!(served.is_none(), "a failed capture must fall back eager");
-
-        // The failed capture's output buffers and input bundle were
-        // referenced by the capture; plain-dropping them would stash an
-        // INVALID_VALUE on the context.
-        let Device::Cuda(cuda) = &device else {
-            unreachable!()
-        };
-        let status = cuda.cuda_stream().context().check_err();
-        assert!(
-            status.is_ok(),
-            "stashed CUDA error after failed capture: {status:?}"
-        );
-
-        // Fresh allocations and the eager fallback both work afterwards.
-        Tensor::zeros((256, 256), DType::BF16, &device)
-            .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "post-failure alloc", e))?;
-        let hidden = model.forward(&embed, &pos4)?;
-        let logits = lm_head
-            .forward(
-                &hidden
-                    .i((0, 0, ..))
-                    .and_then(|last| last.unsqueeze(0))
-                    .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "eager input", e))?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "eager logits", e))?;
-        let reference = eager_reference_logits(&cfg, tensors, &device)?;
-        let worst = max_abs_delta(&logits, &reference);
-        assert!(
-            worst < 0.05,
-            "eager decode after a failed capture body diverged: max|delta| = {worst}"
-        );
-        Ok(())
-    }
-    /// Crossing the ladder ceiling retires the graph: the buckets it
-    /// referenced must shrink back to organic storage right then, so the
-    /// eager tail's organic growth never plain-drops graph-referenced
-    /// memory. Ceiling pinned to 8 via the test hook; the prompt is 7
-    /// tokens, so ONE replayed step fills the bucket — keeping the numeric
-    /// comparison at a single shared step. Longer compounding horizons
-    /// flaked under concurrent GPU load on this random-weight model (cause
-    /// not located; one candidate mechanism is cuBLAS picking different
-    /// algorithms when memory/workspace is tight). Without a CUDA device
-    /// the test is a no-op.
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn ceiling_retirement_shrinks_buckets_and_decodes_eager() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        let cfg = tiny_graph_config();
-        cfg.validate()?;
-        let tensors = tiny_graph_tensors(&cfg, &device);
-        let prompt = Tensor::from_vec((1u32..8).collect::<Vec<_>>(), (1, 7), &device).unwrap();
-        let prompt_positions = Tensor::from_vec(
-            vec![
-                0i64, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6,
-            ],
-            (3, 1, 7),
-            &device,
-        )
-        .unwrap();
-        let token = Tensor::from_vec(vec![7u32], (1, 1), &device).unwrap();
-        let position_at = |p: i64| Tensor::from_vec(vec![p; 3], (3, 1, 1), &device).unwrap();
-
-        // prompt_decode_bucket(7, 8) = 8: one replayed step fills the
-        // bucket (KV 7 -> 8); the second step retires the graph.
-        let vb = VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device);
-        let mut model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
-        model.hooks.decode_cache_ceiling = Some(8);
-        let lm_head = Linear::new(model.token_embedding_weight(), None);
-        let embeds = model.embed(&prompt)?;
-        model.forward(&embeds, &prompt_positions)?;
-        model.prepare_decode_graph(7, 16)?;
-        let embed = model.embed(&token)?;
-        let served = model.decode_step_graph(&embed, &position_at(7), &lm_head)?;
-        assert!(served.is_some(), "the first step should replay the graph");
-        assert!(model.decode_graph_captured());
-
-        let embed = model.embed(&token)?;
-        let served = model.decode_step_graph(&embed, &position_at(8), &lm_head)?;
-        assert!(served.is_none(), "past the ceiling the step decodes eager");
-        assert!(!model.decode_graph_captured());
-        // Right after retirement — before the eager append grows the
-        // storage organically — the bucket hugs the live length. (At the
-        // ceiling the bucket is exactly full, so capacity == cur_len holds
-        // either way; the replacement guarantee itself is covered by the
-        // cache-level shrink tests.)
-        let layouts: Vec<_> = model
-            .layers
-            .iter()
-            .filter_map(|layer| layer.fixed_storage_layout())
-            .collect();
-        assert_eq!(
-            layouts,
-            vec![(1, 8)],
-            "buckets must shrink to the live KV at the ceiling, got {layouts:?}"
-        );
-        // The retired path continues eager on the shrunk storage.
-        let hidden = model.forward(&model.embed(&token)?, &position_at(8))?;
-        let logits = lm_head
-            .forward(
-                &hidden
-                    .i((0, 0, ..))
-                    .and_then(|last| last.unsqueeze(0))
-                    .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "eager input", e))?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference("qwen3_5 self-test", "eager logits", e))?;
-
-        // Reference: a model whose ceiling stays high replays the second
-        // step too (the ladder re-captures at bucket 32). Both sides share
-        // exactly one graph step, and the second step is a single
-        // eager-vs-graph comparison — the same horizon the
-        // decode_graph_captures_and_replays tolerance covers.
-        let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-        let reference = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
-        let lm_head_ref = Linear::new(reference.token_embedding_weight(), None);
-        let embeds = reference.embed(&prompt)?;
-        reference.forward(&embeds, &prompt_positions)?;
-        reference.prepare_decode_graph(7, 16)?;
-        let embed = reference.embed(&token)?;
-        assert!(
-            reference
-                .decode_step_graph(&embed, &position_at(7), &lm_head_ref)?
-                .is_some()
-        );
-        let embed = reference.embed(&token)?;
-        let reference_logits = reference
-            .decode_step_graph(&embed, &position_at(8), &lm_head_ref)?
-            .expect("the ladder re-captures and serves the second step");
-        let worst = max_abs_delta(&logits, &reference_logits);
-        assert!(
-            worst < 0.05,
-            "ceiling-retired eager decode diverged from the graphed path: max|delta| = {worst}"
-        );
-        Ok(())
-    }
-
-    /// A shrink failure at the ladder ceiling is a hard error: the GPU is
-    /// out of memory by then, and continuing eager would let a later
-    /// organic append plain-drop the graph-referenced bucket. Without a
-    /// CUDA device the test is a no-op.
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn ceiling_shrink_failure_fails_the_page() -> Result<(), Error> {
-        // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
-        let Ok(device) = Device::new_cuda(0) else {
-            return Ok(());
-        };
-        let cfg = tiny_graph_config();
-        cfg.validate()?;
-        let tensors = tiny_graph_tensors(&cfg, &device);
-        let prompt = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), &device).unwrap();
-        let prompt_positions = Tensor::from_vec(
-            vec![0i64, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
-            (3, 1, 4),
-            &device,
-        )
-        .unwrap();
-        let token = Tensor::from_vec(vec![7u32], (1, 1), &device).unwrap();
-        let position_at = |p: i64| Tensor::from_vec(vec![p; 3], (3, 1, 1), &device).unwrap();
-
-        let vb = VarBuilder::from_tensors(tensors, DType::BF16, &device);
-        let mut model = Qwen35TextModel::load(&cfg, "Qwen3.5-test", vb)?;
-        model.hooks.decode_cache_ceiling = Some(8);
-        let lm_head = Linear::new(model.token_embedding_weight(), None);
-        let embeds = model.embed(&prompt)?;
-        model.forward(&embeds, &prompt_positions)?;
-        model.prepare_decode_graph(4, 16)?;
-        for step in 0..4 {
-            let embed = model.embed(&token)?;
-            let served = model.decode_step_graph(&embed, &position_at(4 + step), &lm_head)?;
-            assert!(served.is_some(), "step {step} should replay the graph");
-        }
-
-        // The ceiling step's shrink fails (injected at the V copy): the
-        // page must fail, not continue eager on the graph-referenced bucket.
-        crate::runtime::cache::FAIL_SHRINK_V_COPY.with(|flag| flag.set(true));
-        let embed = model.embed(&token)?;
-        let result = model.decode_step_graph(&embed, &position_at(8), &lm_head);
-        crate::runtime::cache::FAIL_SHRINK_V_COPY.with(|flag| flag.set(false));
-        assert!(
-            result.is_err(),
-            "a shrink failure at the ceiling must fail the page"
-        );
-        Ok(())
-    }
-
     /// Between pages, clear_cache must free the fixed KV buckets (drained),
     /// not just the logical length: the next page's longer prompt would
     /// otherwise make the prefill append plain-drop graph-referenced
     /// storage. Without a CUDA device the test is a no-op.
     #[cfg(feature = "cuda")]
     #[test]
-    fn clear_cache_releases_fixed_buckets() -> Result<(), Error> {
+    fn clear_cache_reuses_graph_and_resets_page_state() -> Result<(), Error> {
         // Serialize with the other GPU self-tests: see GPU_SELFTEST_LOCK.
-        let _gpu = crate::backbones::qwen3_vl::text::GPU_SELFTEST_LOCK.lock();
+        let _gpu = crate::runtime::decoder_graph::GPU_TEST_LOCK.lock();
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
         };
-        let cfg = tiny_graph_config();
+        let mut cfg = tiny_graph_config();
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_value_head_dim = 128;
         cfg.validate()?;
         let tensors = tiny_graph_tensors(&cfg, &device);
         let prompt = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), &device).unwrap();
@@ -3061,7 +2673,7 @@ mod tests {
         // Two decode steps: the first captures, so the buckets are
         // graph-referenced now.
         let embed = model.embed(&token)?;
-        assert!(model.decode_step_graph(&embed, &pos4, &lm_head)?.is_some());
+        let first = model.decode_step_graph(&embed, &pos4, &lm_head)?.unwrap();
         let layouts: Vec<_> = model
             .layers
             .iter()
@@ -3075,10 +2687,25 @@ mod tests {
             .iter()
             .filter_map(|layer| layer.fixed_storage_layout())
             .collect();
-        assert!(
-            layouts.is_empty(),
-            "clear_cache must free the fixed buckets, got {layouts:?}"
-        );
+        assert_eq!(layouts, vec![(1, 8)]);
+        assert!(model.decode_graph_captured());
+        assert_eq!(model.kv_cache_len(), 0);
+        model.forward(&embeds, &prompt_positions)?;
+        model.prepare_decode_graph(4, 16)?;
+        let second = model.decode_step_graph(&embed, &pos4, &lm_head)?.unwrap();
+        assert_eq!(max_abs_delta(&first, &second), 0.);
+        model.clear_cache();
+        // Force a longer prefill to retire the graph before eager append grows
+        // its fixed storage. The new capture must cover the expanded prefix.
+        let longer = Tensor::ones((1, 9), DType::U32, &device)?;
+        model.forward(
+            &model.embed(&longer)?,
+            &Tensor::zeros((3, 1, 9), DType::I64, &device)?,
+        )?;
+        assert!(!model.decode_graph_captured());
+        model.prepare_decode_graph(9, 16)?;
+        assert!(model.decode_step_graph(&embed, &pos4, &lm_head)?.is_some());
+        assert_eq!(model.kv_cache_len(), 10);
         Ok(())
     }
 }

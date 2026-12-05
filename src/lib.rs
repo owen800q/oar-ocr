@@ -25,13 +25,13 @@
 //!
 //! ## Modules
 //!
-//! * [`core`] - Core traits, error handling, and batch processing
-//! * [`domain`] - Domain types like orientation helpers and prediction models
-//! * [`models`] - Model adapters for different OCR tasks
-//! * [`oarocr`] - High-level OCR pipeline builders
+//! * [`core`] - Configuration, error handling, and ONNX Runtime inference
+//! * [`domain`] - Text regions, document structure, and DocLang export
+//! * [`models`] - Low-level ONNX model implementations
+//! * [`oarocr`] - High-level OCR and document structure pipeline builders
 //! * [`processors`] - Image processing utilities
 //! * [`utils`] - Utility functions for images and tensors
-//! * [`predictors`] - Task-specific predictor interfaces
+//! * [`predictors`] - Concrete task-specific predictors
 //!
 //! ## Quick Start
 //!
@@ -142,9 +142,6 @@ pub mod oarocr;
 // Indra OCR, Datalab's ONNX page reader (its own pipeline)
 pub mod indra;
 
-// Re-export derive macros for convenient use
-pub use oar_ocr_derive::{ConfigValidator, TaskPredictorBuilder};
-
 /// Prelude module for convenient imports.
 ///
 /// Bring the essentials into scope with a single use statement:
@@ -155,18 +152,17 @@ pub use oar_ocr_derive::{ConfigValidator, TaskPredictorBuilder};
 ///
 /// Included items focus on the most common tasks:
 /// - Builder APIs (`OAROCRBuilder`, `OARStructureBuilder`)
-/// - Edge processors (`EdgeProcessorConfig`)
 /// - Results (`OAROCRResult`, `TextRegion`)
 /// - Essential error and result types (`OCRError`, `OcrResult`)
 /// - Basic image loading (`load_image`, `load_images`)
 ///
-/// For advanced customization (model adapters, traits),
-/// import directly from the respective modules (e.g., `oar_ocr::models`, `oar_ocr::core::traits`).
+/// For advanced customization, import directly from the respective modules
+/// (e.g., `oar_ocr::models`, `oar_ocr::predictors`, `oar_ocr::core`).
 pub mod prelude {
     // High-level builder APIs
     pub use crate::oarocr::{
-        EdgeProcessorConfig, OAROCR, OAROCRBuilder, OAROCRPageWithRows, OAROCRResult, OARStructure,
-        OARStructureBuilder, PpOcrV6Size, TextRegion,
+        OAROCR, OAROCRBuilder, OAROCRPageWithRows, OAROCRResult, OARStructure, OARStructureBuilder,
+        PpOcrV6Size, TextRegion,
     };
 
     // Error Handling

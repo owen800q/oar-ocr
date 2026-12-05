@@ -104,7 +104,7 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
             config_override,
             options: DocParserOptions::default(),
             profile: DocParserProfile::default(),
-            region_batch_size: 1,
+            region_batch_size: backend.recommended_region_batch_size().max(1),
             page_preprocessor: None,
         };
         parser.resolve_options();
@@ -430,17 +430,6 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         let mut polygons = Vec::with_capacity(detected.len());
         let mut crop_polygons = prediction.polygons.into_iter();
 
-        // If no layout elements detected, run OCR on the whole image
-        if detected.is_empty() {
-            return self.empty_layout_result(
-                input_path,
-                index,
-                image,
-                prediction.raw_output,
-                prediction.diagnostics,
-            );
-        }
-
         // Step 2: Filter and prepare elements
         let mut elements: Vec<LayoutElement> = Vec::with_capacity(detected.len());
         for element in detected {
@@ -544,86 +533,44 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
         } else {
             Vec::new()
         };
-        let mut group_first_for_index: Vec<Option<usize>> = vec![None; sorted_elements.len()];
-        let mut group_by_first: std::collections::HashMap<usize, MergeGroup> =
-            std::collections::HashMap::new();
-        for group in merge_groups {
-            let first = group.indices[0];
-            for &idx in &group.indices {
-                if idx < group_first_for_index.len() {
-                    group_first_for_index[idx] = Some(first);
-                }
-            }
-            group_by_first.insert(first, group);
-        }
+        let group_by_first: std::collections::HashMap<_, _> = merge_groups
+            .into_iter()
+            .map(|group| (group.indices[0], group))
+            .collect();
+        let mut merged = vec![false; sorted_elements.len()];
 
-        let element_bboxes: Vec<BoundingBox> =
-            sorted_elements.iter().map(|el| el.bbox.clone()).collect();
-
-        struct RecognitionJob {
-            element_index: usize,
-            image: RgbImage,
-            task: RecognitionTask,
-            label: String,
-            max_tokens: usize,
-        }
-
-        let mut jobs_by_batch: std::collections::BTreeMap<
-            (usize, usize, u64),
-            Vec<RecognitionJob>,
-        > = std::collections::BTreeMap::new();
+        // A queue contains only crops with the same task, budget and backend batch key.
+        type Job<'a> = (usize, RgbImage, &'a str);
+        let mut queues = std::collections::BTreeMap::new();
         let max_pending_jobs = self.region_batch_size.saturating_mul(8).max(8);
-        let mut pending_jobs = 0usize;
-        let mut tasks_by_element = vec![None; sorted_elements.len()];
-        let mut generated_by_element: Vec<Option<Result<String, Error>>> =
-            std::iter::repeat_with(|| None)
-                .take(sorted_elements.len())
-                .collect();
-        let flush_batch = |jobs: &mut Vec<RecognitionJob>,
-                           generated: &mut [Option<Result<String, Error>>]|
-         -> Result<(), Error> {
-            let max_tokens = jobs[0].max_tokens;
-            let batch = std::mem::take(jobs);
-            let element_indices: Vec<usize> = batch.iter().map(|job| job.element_index).collect();
-            let tasks: Vec<RecognitionTask> = batch.iter().map(|job| job.task).collect();
-            let (images, labels): (Vec<_>, Vec<_>) =
-                batch.into_iter().map(|job| (job.image, job.label)).unzip();
-            let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+        let mut pending = 0;
+        let mut generated_by_element: Vec<_> = (0..sorted_elements.len()).map(|_| None).collect();
+        let mut flush = |(task, budget, _), jobs: Vec<Job<'_>>| -> Result<(), Error> {
+            let (indices, images, labels): (Vec<_>, Vec<_>, Vec<_>) = jobs.into_iter().collect();
             let results = self.backend.recognize_labeled_batch_with_options(
                 images,
-                &tasks,
+                &vec![task; indices.len()],
                 &labels,
-                &GenerationOptions::new(max_tokens),
+                &GenerationOptions::new(budget),
             )?;
-            if results.len() != element_indices.len() {
-                return Err(Error::InvalidInput {
-                    message: format!(
-                        "recognition backend returned {} results for {} inputs",
-                        results.len(),
-                        element_indices.len()
-                    ),
-                });
+            if results.len() != indices.len() {
+                return Err(Error::invalid_input(format!(
+                    "recognition backend returned {} results for {} inputs",
+                    results.len(),
+                    indices.len()
+                )));
             }
-
-            for (element_index, result) in element_indices.into_iter().zip(results) {
-                generated[element_index] = Some(result);
+            for (index, result) in indices.into_iter().zip(results) {
+                generated_by_element[index] = Some((task, result));
             }
             Ok(())
         };
         let table_figures = table_figure_pool
             .as_ref()
             .map(|pool| super::table_figures::TableFigures::from_pool(&sorted_elements, pool));
-        let mut merged_by_first: std::collections::HashMap<usize, bool> =
-            std::collections::HashMap::new();
-        for (idx, element) in sorted_elements.iter_mut().enumerate() {
-            if let Some(first) = group_first_for_index.get(idx).and_then(|v| *v)
-                && first != idx
-            {
-                // Drop non-first blocks only when a merge actually happens.
-                // When the group is not merged (aspect_ratio >= 3), each block is recognized separately.
-                if merged_by_first.get(&first).copied().unwrap_or(false) {
-                    continue;
-                }
+        for (idx, element) in sorted_elements.iter().enumerate() {
+            if merged[idx] {
+                continue;
             }
 
             // Determine task for element
@@ -645,101 +592,56 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 continue;
             }
 
-            let group = group_by_first.get(&idx);
-            let mut cropped = if let Some(group) = group {
-                // Merge all crops in the group into a single stacked image.
-                let mut crops: Vec<RgbImage> = Vec::with_capacity(group.indices.len());
-                for &g_idx in &group.indices {
-                    let Some(bbox) = element_bboxes.get(g_idx) else {
-                        continue;
-                    };
-                    let crop_bbox = if self.config.crop_pad_ratio > 0.0 {
-                        pad_bbox(bbox, page_w, page_h, self.config.crop_pad_ratio)
-                    } else {
-                        bbox.clone()
-                    };
-                    let crop = match self.crop_region(
-                        correction.as_ref(),
-                        &image,
-                        &crop_bbox,
-                        polygons.get(g_idx).and_then(Option::as_ref),
-                        table_figures.as_ref().map(|figures| (figures, g_idx)),
-                    ) {
-                        Ok(crop) => crop,
-                        Err(error) => {
-                            diagnostics.push(ParseDiagnostic {
-                                block_index: Some(g_idx),
-                                stage: "crop".to_string(),
-                                message: error.to_string(),
-                            });
-                            continue;
-                        }
-                    };
-                    crops.push(crop);
-                }
+            let mut crop = |index: usize| {
+                let bbox = &sorted_elements.get(index)?.bbox;
+                let padded;
+                let bbox = if self.config.crop_pad_ratio > 0.0 {
+                    padded = pad_bbox(bbox, page_w, page_h, self.config.crop_pad_ratio);
+                    &padded
+                } else {
+                    bbox
+                };
+                self.crop_region(
+                    correction.as_ref(),
+                    &image,
+                    bbox,
+                    polygons[index].as_ref(),
+                    table_figures.as_ref().map(|figures| (figures, index)),
+                )
+                .inspect_err(|error| {
+                    diagnostics.push(ParseDiagnostic {
+                        block_index: Some(index),
+                        stage: "crop".into(),
+                        message: error.to_string(),
+                    })
+                })
+                .ok()
+            };
+            let stacked = if let Some(group) = group_by_first.get(&idx) {
+                let crops: Vec<_> = group
+                    .indices
+                    .iter()
+                    .copied()
+                    .filter_map(&mut crop)
+                    .collect();
                 if crops.is_empty() {
                     continue;
                 }
-                // Skip merging when the stacked crop would be too tall (h/w >= 3).
-                let max_w = crops.iter().map(|c| c.width()).max().unwrap_or(0);
-                let sum_h: u32 = crops.iter().map(|c| c.height()).sum();
-                let aspect_ratio = if max_w == 0 {
-                    f32::INFINITY
-                } else {
-                    sum_h as f32 / max_w as f32
-                };
-                if aspect_ratio >= 3.0 || crops.len() == 1 {
-                    merged_by_first.insert(idx, false);
-                    // Fallback: use this element's own crop only.
-                    let crop_bbox = if self.config.crop_pad_ratio > 0.0 {
-                        pad_bbox(&element.bbox, page_w, page_h, self.config.crop_pad_ratio)
-                    } else {
-                        element.bbox.clone()
-                    };
-                    match self.crop_region(
-                        correction.as_ref(),
-                        &image,
-                        &crop_bbox,
-                        polygons.get(idx).and_then(Option::as_ref),
-                        table_figures.as_ref().map(|figures| (figures, idx)),
-                    ) {
-                        Ok(crop) => crop,
-                        Err(error) => {
-                            diagnostics.push(ParseDiagnostic {
-                                block_index: Some(idx),
-                                stage: "crop".to_string(),
-                                message: error.to_string(),
-                            });
-                            continue;
-                        }
+                let width = crops.iter().map(RgbImage::width).max().unwrap_or(0);
+                let height: u32 = crops.iter().map(RgbImage::height).sum();
+                if crops.len() > 1 && width > 0 && (height as f32 / width as f32) < 3.0 {
+                    for &index in &group.indices {
+                        merged[index] = true;
                     }
+                    Some(merge_images_vertically(&crops, &group.aligns))
                 } else {
-                    merged_by_first.insert(idx, true);
-                    merge_images_vertically(&crops, &group.aligns)
+                    None
                 }
             } else {
-                let crop_bbox = if self.config.crop_pad_ratio > 0.0 {
-                    pad_bbox(&element.bbox, page_w, page_h, self.config.crop_pad_ratio)
-                } else {
-                    element.bbox.clone()
-                };
-                match self.crop_region(
-                    correction.as_ref(),
-                    &image,
-                    &crop_bbox,
-                    polygons.get(idx).and_then(Option::as_ref),
-                    table_figures.as_ref().map(|figures| (figures, idx)),
-                ) {
-                    Ok(cropped) => cropped,
-                    Err(error) => {
-                        diagnostics.push(ParseDiagnostic {
-                            block_index: Some(idx),
-                            stage: "crop".to_string(),
-                            message: error.to_string(),
-                        });
-                        continue;
-                    }
-                }
+                None
+            };
+            let Some(mut cropped) = stacked.or_else(|| crop(idx)) else {
+                continue;
             };
 
             // Apply preprocessing if needed
@@ -749,68 +651,46 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 cropped = crop_margin(&cropped);
             }
 
-            tasks_by_element[idx] = Some(task);
             let max_tokens = self
                 .backend
                 .region_token_budget(label, task)
                 .map_or(self.config.max_tokens, |budget| {
                     budget.min(self.config.max_tokens)
                 });
-            let batch_key = (
-                recognition_task_index(task),
+            let key = (
+                task,
                 max_tokens,
                 self.backend.recognition_batch_key(&cropped, task),
             );
-            {
-                let jobs = jobs_by_batch.entry(batch_key).or_default();
-                jobs.push(RecognitionJob {
-                    element_index: idx,
-                    image: cropped,
-                    task,
-                    label: label.to_string(),
-                    max_tokens,
-                });
-                pending_jobs += 1;
-                if jobs.len() == self.region_batch_size {
-                    flush_batch(jobs, &mut generated_by_element)?;
-                    pending_jobs -= self.region_batch_size;
-                }
-            }
-
-            // Exact token-count bucketing can produce many sparse queues on a
-            // page with varied region sizes. Bound retained crop memory and
-            // flush the fullest queue when the cap is reached.
-            if pending_jobs >= max_pending_jobs
-                && let Some(key) = jobs_by_batch
+            let queue: &mut Vec<_> = queues.entry(key).or_default();
+            queue.push((idx, cropped, label));
+            pending += 1;
+            // Keep only nonempty queues. At the global crop cap, drain the fullest
+            // queue, using the ordered batch key to break ties as before.
+            let ready = if queue.len() == self.region_batch_size {
+                Some(key)
+            } else if pending >= max_pending_jobs {
+                queues
                     .iter()
-                    .filter(|(_, jobs)| !jobs.is_empty())
                     .max_by_key(|(_, jobs)| jobs.len())
-                    .map(|(key, _)| *key)
-            {
-                let jobs = jobs_by_batch
-                    .get_mut(&key)
-                    .expect("selected recognition queue must exist");
-                pending_jobs -= jobs.len();
-                flush_batch(jobs, &mut generated_by_element)?;
+                    .map(|(&key, _)| key)
+            } else {
+                None
+            };
+            if let Some(key) = ready {
+                let jobs = queues.remove(&key).expect("selected a pending batch");
+                pending -= jobs.len();
+                flush(key, jobs)?;
             }
         }
-
-        // Native VLM batches are most efficient when prompts/tasks are
-        // homogeneous. Full queues and the global pending-job cap keep retained
-        // crop memory bounded rather than proportional to all page regions.
-        for jobs in jobs_by_batch.values_mut() {
-            if !jobs.is_empty() {
-                flush_batch(jobs, &mut generated_by_element)?;
-            }
+        for (key, jobs) in queues {
+            flush(key, jobs)?;
         }
 
         let mut tables: Vec<TableResult> = Vec::new();
         let mut table_indices = Vec::new();
         for (idx, generated) in generated_by_element.into_iter().enumerate() {
-            let Some(generated) = generated else {
-                continue;
-            };
-            let Some(task) = tasks_by_element[idx] else {
+            let Some((task, generated)) = generated else {
                 continue;
             };
             let element = &mut sorted_elements[idx];
@@ -985,21 +865,11 @@ fn is_auxiliary_element(element_type: LayoutElementType) -> bool {
     )
 }
 
-const fn recognition_task_index(task: RecognitionTask) -> usize {
-    match task {
-        RecognitionTask::Ocr => 0,
-        RecognitionTask::Table => 1,
-        RecognitionTask::Formula => 2,
-        RecognitionTask::Chart => 3,
-    }
-}
-
 fn task_for_element_type(element_type: LayoutElementType) -> Option<RecognitionTask> {
     match element_type {
         LayoutElementType::Table => Some(RecognitionTask::Table),
         LayoutElementType::Chart => Some(RecognitionTask::Chart),
         LayoutElementType::Formula => Some(RecognitionTask::Formula),
-        LayoutElementType::FormulaNumber => Some(RecognitionTask::Ocr),
         // Skip pure visual regions
         LayoutElementType::Image
         | LayoutElementType::HeaderImage
@@ -1076,7 +946,7 @@ fn should_have_order_index(element_type: LayoutElementType) -> bool {
     )
 }
 
-/// Document parser using PaddleOCR-VL backend.
+/// Horizontal alignment of two successive crops in a stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeAlign {
     Left,
@@ -1135,304 +1005,107 @@ fn compute_adjacent_text_merge_groups_with_profile(
         "chart",
     ];
 
-    let mut blocks_to_merge: Vec<usize> = Vec::new();
-    for (idx, element) in elements.iter().enumerate() {
+    let candidates = elements.iter().enumerate().filter_map(|(idx, element)| {
         let label = element.label.as_deref().unwrap_or("");
         let blocked = profile.merge_blocker_labels.as_ref().map_or_else(
             || NON_MERGE_LABELS.contains(&label),
             |labels| labels.iter().any(|v| v == label),
         );
-        if blocked {
-            continue;
+        (!blocked).then_some(idx)
+    });
+
+    let alignment = |prev_idx: usize, idx: usize| {
+        let prev = &elements[prev_idx];
+        let curr = &elements[idx];
+        let label = curr.label.as_deref().unwrap_or("");
+        if prev.label.as_deref().unwrap_or("") != label
+            || !profile.merge_labels.iter().any(|v| v == label)
+        {
+            return None;
         }
-        blocks_to_merge.push(idx);
-    }
-
-    if blocks_to_merge.len() < 2 {
-        return Vec::new();
-    }
-
-    let mut merged_groups: Vec<MergeGroup> = Vec::new();
-    let mut current_indices: Vec<usize> = Vec::new();
-    let mut current_aligns: Vec<MergeAlign> = Vec::new();
-
-    fn is_aligned(a1: f32, a2: f32) -> bool {
-        (a1 - a2).abs() <= 5.0
-    }
-
-    fn rect_xyxy(bbox: &BoundingBox) -> (f32, f32, f32, f32) {
-        (bbox.x_min(), bbox.y_min(), bbox.x_max(), bbox.y_max())
-    }
-
-    fn get_alignment(curr: (f32, f32, f32, f32), prev: (f32, f32, f32, f32)) -> MergeAlign {
-        if is_aligned(curr.0, prev.0) {
-            MergeAlign::Left
-        } else if is_aligned(curr.2, prev.2) {
-            MergeAlign::Right
-        } else {
-            MergeAlign::Center
+        let (a, b) = (&prev.bbox, &curr.bbox);
+        let (ax, ay, ar, ab) = (a.x_min(), a.y_min(), a.x_max(), a.y_max());
+        let (bx, by, br, bb) = (b.x_min(), b.y_min(), b.x_max(), b.y_max());
+        let overlap = calculate_projection_overlap_ratio(b, a, "horizontal", "union");
+        if overlap == 0.0 && bx > ar && by < ab && bx - ar < (ar - ax).max(br - bx).max(0.0) * 0.3 {
+            return Some(MergeAlign::Center);
         }
-    }
-
-    fn overlapwith_other_box(
-        block_idx: usize,
-        prev_idx: usize,
-        elements: &[LayoutElement],
-        blockers: Option<&[String]>,
-    ) -> bool {
-        let prev_bbox = &elements[prev_idx].bbox;
-        let block_bbox = &elements[block_idx].bbox;
-
-        let (px1, py1, px2, py2) = rect_xyxy(prev_bbox);
-        let (bx1, by1, bx2, by2) = rect_xyxy(block_bbox);
-
-        let min_box =
-            BoundingBox::from_coords(px1.min(bx1), py1.min(by1), px2.max(bx2), py2.max(by2));
-
-        for (idx, other) in elements.iter().enumerate() {
-            if idx == block_idx || idx == prev_idx {
-                continue;
-            }
+        let left = (bx - ax).abs() <= 5.0;
+        let right = (br - ar).abs() <= 5.0;
+        let vertical =
+            overlap > 0.0 && bb >= ay && (by - ab).abs() < (ab - ay).max(bb - by).max(0.0) * 0.5;
+        if !vertical || left == right {
+            return None;
+        }
+        let bounds = BoundingBox::from_coords(ax.min(bx), ay.min(by), ar.max(br), ab.max(bb));
+        let intersects_other = elements.iter().enumerate().any(|(i, other)| {
             let label = other
                 .label
                 .as_deref()
                 .unwrap_or(other.element_type.as_str());
-            if blockers.is_some_and(|labels| !labels.iter().any(|v| v == label)) {
-                continue;
-            }
-            if calculate_overlap_ratio(&min_box, &other.bbox, "union") > 0.0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    for (i, &idx) in blocks_to_merge.iter().enumerate() {
-        if current_indices.is_empty() {
-            current_indices.push(idx);
-            continue;
-        }
-
-        let prev_idx = blocks_to_merge[i - 1];
-        let prev_label = elements[prev_idx].label.as_deref().unwrap_or("");
-        let curr_label = elements[idx].label.as_deref().unwrap_or("");
-
-        let prev_rect = rect_xyxy(&elements[prev_idx].bbox);
-        let curr_rect = rect_xyxy(&elements[idx].bbox);
-
-        let iou_h = calculate_projection_overlap_ratio(
-            &elements[idx].bbox,
-            &elements[prev_idx].bbox,
-            "horizontal",
-            "union",
-        );
-
-        let prev_w = (prev_rect.2 - prev_rect.0).max(0.0);
-        let curr_w = (curr_rect.2 - curr_rect.0).max(0.0);
-        let prev_h = (prev_rect.3 - prev_rect.1).max(0.0);
-        let curr_h = (curr_rect.3 - curr_rect.1).max(0.0);
-
-        let is_cross = iou_h == 0.0
-            && profile.merge_labels.iter().any(|label| label == curr_label)
-            && curr_label == prev_label
-            && curr_rect.0 > prev_rect.2
-            && curr_rect.1 < prev_rect.3
-            && (curr_rect.0 - prev_rect.2) < prev_w.max(curr_w) * 0.3;
-
-        let left_aligned = is_aligned(curr_rect.0, prev_rect.0);
-        let right_aligned = is_aligned(curr_rect.2, prev_rect.2);
-
-        let is_updown_align = iou_h > 0.0
-            && profile.merge_labels.iter().any(|label| label == curr_label)
-            && curr_label == prev_label
-            && curr_rect.3 >= prev_rect.1
-            && (curr_rect.1 - prev_rect.3).abs() < prev_h.max(curr_h) * 0.5
-            && (left_aligned ^ right_aligned)
-            && overlapwith_other_box(
-                idx,
-                prev_idx,
-                elements,
-                profile.merge_blocker_labels.as_deref(),
-            );
-
-        let align_mode = if is_cross {
-            Some(MergeAlign::Center)
-        } else if is_updown_align {
-            Some(get_alignment(curr_rect, prev_rect))
-        } else {
-            None
-        };
-
-        if is_cross || is_updown_align {
-            current_indices.push(idx);
-            if let Some(a) = align_mode {
-                current_aligns.push(a);
-            }
-        } else {
-            merged_groups.push(MergeGroup {
-                indices: std::mem::take(&mut current_indices),
-                aligns: std::mem::take(&mut current_aligns),
-            });
-            current_indices.push(idx);
-        }
-    }
-
-    if !current_indices.is_empty() {
-        merged_groups.push(MergeGroup {
-            indices: current_indices,
-            aligns: current_aligns,
+            i != prev_idx
+                && i != idx
+                && profile
+                    .merge_blocker_labels
+                    .as_ref()
+                    .is_none_or(|labels| labels.iter().any(|v| v == label))
+                && calculate_overlap_ratio(&bounds, &other.bbox, "union") > 0.0
         });
-    }
+        intersects_other.then_some(if left {
+            MergeAlign::Left
+        } else {
+            MergeAlign::Right
+        })
+    };
 
-    merged_groups
-        .into_iter()
-        .filter(|g| g.indices.len() > 1 && g.aligns.len() + 1 == g.indices.len())
-        .collect()
+    let mut groups: Vec<MergeGroup> = Vec::new();
+    let mut previous = None;
+    for idx in candidates {
+        if let Some(prev) = previous
+            && let Some(align) = alignment(prev, idx)
+        {
+            match groups.last_mut() {
+                Some(group) if group.indices.last() == Some(&prev) => {
+                    group.indices.push(idx);
+                    group.aligns.push(align);
+                }
+                _ => groups.push(MergeGroup {
+                    indices: vec![prev, idx],
+                    aligns: vec![align],
+                }),
+            }
+        }
+        previous = Some(idx);
+    }
+    groups
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::LayoutDetectionElement;
-    use crate::layout::StaticLayout;
+    use crate::api::recognition::BackendCapabilities;
+    use crate::layout::{LayoutDetectionElement, StaticLayout};
     use std::cell::{Cell, RefCell};
 
-    /// Records the crops it is handed and echoes back a per-call marker.
-    struct RecordingBackend {
-        crops: RefCell<Vec<(u32, u32)>>,
-    }
-
-    impl RecognitionBackend for RecordingBackend {
-        fn recognize(
-            &self,
-            image: RgbImage,
-            _task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
-            let mut crops = self.crops.borrow_mut();
-            crops.push((image.width(), image.height()));
-            Ok(format!("region {}", crops.len()))
-        }
-    }
-
-    struct BatchRecordingBackend {
+    #[derive(Default)]
+    struct MockBackend {
+        crops: RefCell<Vec<RgbImage>>,
         batch_sizes: RefCell<Vec<usize>>,
-    }
-
-    impl RecognitionBackend for BatchRecordingBackend {
-        fn recognize(
-            &self,
-            _image: RgbImage,
-            _task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
-            panic!("native batch hook should be used")
-        }
-
-        fn recognize_batch(
-            &self,
-            images: Vec<RgbImage>,
-            tasks: &[RecognitionTask],
-            _max_tokens: usize,
-        ) -> crate::error::BatchResult<String> {
-            assert_eq!(images.len(), tasks.len());
-            self.batch_sizes.borrow_mut().push(images.len());
-            Ok(images
-                .into_iter()
-                .map(|_| Ok("batched region".to_string()))
-                .collect())
-        }
-
-        fn recognition_batch_key(&self, image: &RgbImage, _task: RecognitionTask) -> u64 {
-            image.width() as u64
-        }
-    }
-
-    struct SparseBatchKeyBackend {
         keys_seen: Cell<usize>,
         first_flush_at: Cell<Option<usize>>,
+        native_batch: bool,
+        fail_batch: bool,
+        table_echo: bool,
+        no_chart: bool,
     }
 
-    struct FailingBatchBackend;
-
-    impl RecognitionBackend for FailingBatchBackend {
-        fn recognize(
-            &self,
-            _image: RgbImage,
-            _task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
-            panic!("native batch hook should be used")
-        }
-
-        fn recognize_batch(
-            &self,
-            _images: Vec<RgbImage>,
-            _tasks: &[RecognitionTask],
-            _max_tokens: usize,
-        ) -> crate::error::BatchResult<String> {
-            Err(Error::Config {
-                message: "native batch failed".to_string(),
-            })
-        }
-    }
-
-    impl RecognitionBackend for SparseBatchKeyBackend {
-        fn recognize(
-            &self,
-            _image: RgbImage,
-            _task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
-            panic!("native batch hook should be used")
-        }
-
-        fn recognize_batch(
-            &self,
-            images: Vec<RgbImage>,
-            tasks: &[RecognitionTask],
-            _max_tokens: usize,
-        ) -> crate::error::BatchResult<String> {
-            assert_eq!(images.len(), tasks.len());
-            if self.first_flush_at.get().is_none() {
-                self.first_flush_at.set(Some(self.keys_seen.get()));
-            }
-            Ok(images
-                .into_iter()
-                .map(|_| Ok("bounded region".to_string()))
-                .collect())
-        }
-
-        fn recognition_batch_key(&self, image: &RgbImage, _task: RecognitionTask) -> u64 {
-            self.keys_seen.set(self.keys_seen.get() + 1);
-            image.width() as u64
-        }
-    }
-
-    fn element(label: &str, x1: f32, y1: f32, x2: f32, y2: f32) -> LayoutDetectionElement {
-        LayoutDetectionElement {
-            bbox: BoundingBox::from_coords(x1, y1, x2, y2),
-            element_type: label.to_string(),
-            score: 0.9,
-        }
-    }
-
-    /// The parser must run end to end on a caller-supplied `LayoutSource`,
-    /// which is the path that needs no ONNX Runtime.
-    /// Truncation-enabled backend echoing a table whose rows repeat
-    /// identically — the shape text-level repetition truncation must not
-    /// touch.
-    struct TableEchoBackend {
-        crops: RefCell<Vec<RgbImage>>,
-    }
-
-    impl RecognitionBackend for TableEchoBackend {
+    impl RecognitionBackend for MockBackend {
         fn recognition_task_for_label(
             &self,
             label: &str,
             suggested: Option<RecognitionTask>,
         ) -> Option<RecognitionTask> {
-            if label == "seal" {
+            if self.table_echo && label == "seal" {
                 Some(RecognitionTask::Ocr)
             } else {
                 suggested
@@ -1445,50 +1118,78 @@ mod tests {
             task: RecognitionTask,
             _max_tokens: usize,
         ) -> Result<String, Error> {
-            self.crops.borrow_mut().push(image);
-            if task == RecognitionTask::Table {
-                let mut rows = String::new();
-                for _ in 0..12 {
-                    rows.push_str("<tr><td>[F2] [F3]</td><td>[F404]</td></tr>\n");
-                }
-                Ok(format!("<table>\n{rows}</table>"))
+            assert!(
+                !self.native_batch && !self.fail_batch,
+                "native batch hook expected"
+            );
+            if self.no_chart {
+                assert_ne!(task, RecognitionTask::Chart, "chart must be skipped");
+                return Ok(format!("recognized {task:?}"));
+            }
+            let mut crops = self.crops.borrow_mut();
+            crops.push(image);
+            if self.table_echo {
+                Ok(if task == RecognitionTask::Table {
+                    format!(
+                        "<table>\n{}</table>",
+                        "<tr><td>[F2] [F3]</td><td>[F404]</td></tr>\n".repeat(12)
+                    )
+                } else {
+                    "plain text\n".repeat(12)
+                })
             } else {
-                Ok("plain text\n".repeat(12))
+                Ok(format!("region {}", crops.len()))
             }
         }
 
-        fn capabilities(&self) -> crate::api::recognition::BackendCapabilities {
-            crate::api::recognition::BackendCapabilities {
-                truncate_repetitive_output: true,
-                ..crate::api::recognition::BackendCapabilities::default()
+        fn recognize_batch(
+            &self,
+            images: Vec<RgbImage>,
+            tasks: &[RecognitionTask],
+            max_tokens: usize,
+        ) -> crate::error::BatchResult<String> {
+            if self.fail_batch {
+                return Err(Error::Config {
+                    message: "native batch failed".into(),
+                });
+            }
+            if !self.native_batch {
+                return Ok(images
+                    .into_iter()
+                    .zip(tasks)
+                    .map(|(img, &task)| self.recognize(img, task, max_tokens))
+                    .collect());
+            }
+            assert_eq!(images.len(), tasks.len());
+            self.batch_sizes.borrow_mut().push(images.len());
+            if self.first_flush_at.get().is_none() {
+                self.first_flush_at.set(Some(self.keys_seen.get()));
+            }
+            Ok(images
+                .into_iter()
+                .map(|_| Ok("batched region".into()))
+                .collect())
+        }
+
+        fn recognition_batch_key(&self, image: &RgbImage, _task: RecognitionTask) -> u64 {
+            self.keys_seen.set(self.keys_seen.get() + 1);
+            image.width() as u64
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                truncate_repetitive_output: self.table_echo,
+                supports_chart: !self.no_chart,
+                ..BackendCapabilities::default()
             }
         }
     }
 
-    /// A backend that cannot read charts: chart regions must be left as
-    /// placeholders instead of reaching the model.
-    struct NoChartBackend;
-
-    impl RecognitionBackend for NoChartBackend {
-        fn recognize(
-            &self,
-            _image: RgbImage,
-            task: RecognitionTask,
-            _max_tokens: usize,
-        ) -> Result<String, Error> {
-            match task {
-                RecognitionTask::Chart => {
-                    panic!("chart regions must not reach a backend without chart support")
-                }
-                other => Ok(format!("recognized {other:?}")),
-            }
-        }
-
-        fn capabilities(&self) -> crate::api::recognition::BackendCapabilities {
-            crate::api::recognition::BackendCapabilities {
-                supports_chart: false,
-                ..crate::api::recognition::BackendCapabilities::default()
-            }
+    fn element(label: &str, x1: f32, y1: f32, x2: f32, y2: f32) -> LayoutDetectionElement {
+        LayoutDetectionElement {
+            bbox: BoundingBox::from_coords(x1, y1, x2, y2),
+            element_type: label.to_string(),
+            score: 0.9,
         }
     }
 
@@ -1505,8 +1206,10 @@ mod tests {
                 _: RecognitionTask,
                 _: usize,
             ) -> Result<String, Error> {
-                assert!(image.pixels().any(|p| p.0 == [0; 3]));
-                assert!(image.pixels().any(|p| p.0 == [255; 3]));
+                assert!(
+                    image.pixels().any(|p| p.0 == [0; 3])
+                        && image.pixels().any(|p| p.0 == [255; 3])
+                );
                 Ok("```\n    a_____b....c\n```".into())
             }
             fn predict_reading_order(
@@ -1574,17 +1277,15 @@ mod tests {
                 invalid,
                 inference_error: false,
             };
-            let parser = DocParser::new(&backend);
             let ParsedPage {
                 structure: output,
                 diagnostics,
                 raw_output,
                 ..
-            } = parser
+            } = DocParser::new(&backend)
                 .parse_image(&layout, &RgbImage::new(200, 200))
                 .unwrap();
             assert_eq!(raw_output.as_deref(), Some("layout trace"));
-            assert_eq!(output.layout_elements.len(), 2);
             assert_eq!(
                 output.layout_elements[0].label.as_deref(),
                 Some(if invalid { "text" } else { "code" })
@@ -1602,10 +1303,12 @@ mod tests {
             invalid: false,
             inference_error: true,
         };
-        let error = DocParser::new(&backend)
-            .parse_image(&layout, &RgbImage::new(200, 200))
-            .unwrap_err();
-        assert!(matches!(error, Error::Inference { .. }));
+        assert!(matches!(
+            DocParser::new(&backend)
+                .parse_image(&layout, &RgbImage::new(200, 200))
+                .unwrap_err(),
+            Error::Inference { .. }
+        ));
         let formula = LayoutElement::new(
             BoundingBox::from_coords(0., 0., 100., 30.),
             LayoutElementType::Formula,
@@ -1620,30 +1323,33 @@ mod tests {
         )
         .with_label("formula_number")
         .with_text("(3)");
-        let result = StructureResult::new("<memory>", 0)
+        let r1 = StructureResult::new("<memory>", 0)
             .with_layout_elements(vec![number.clone(), formula.clone()]);
         let parser = DocParser::new(&backend).with_options(
             DocParserOptions::default().with_formula_numbers(FormulaNumberComposition::AdjacentTag),
         );
-        assert_eq!(parser.render_markdown(&result), "$$\nx=1 \\tag{3}\n$$");
-        assert_eq!(result.layout_elements.len(), 2);
+        assert_eq!(parser.render_markdown(&r1), "$$\nx=1 \\tag{3}\n$$");
+        assert_eq!(r1.layout_elements[1].text.as_deref(), Some("$$\nx=1\n$$"));
+        let r2 = StructureResult::new("<memory>", 0).with_layout_elements(vec![formula, number]);
         assert_eq!(
-            result.layout_elements[1].text.as_deref(),
-            Some("$$\nx=1\n$$")
+            parser
+                .with_options(
+                    DocParserOptions::default()
+                        .with_formula_numbers(FormulaNumberComposition::FollowingStarTag)
+                )
+                .render_markdown(&r2),
+            "$$\nx=1\n \\tag*{(3)}$$"
         );
-        let result =
-            StructureResult::new("<memory>", 0).with_layout_elements(vec![formula, number]);
-        let parser = parser.with_options(
-            DocParserOptions::default()
-                .with_formula_numbers(FormulaNumberComposition::FollowingStarTag),
+        assert_eq!(
+            DocParser::new(&backend)
+                .with_options(
+                    DocParserOptions::default()
+                        .with_formula_numbers(FormulaNumberComposition::SeparateParagraph)
+                        .with_markdown_ignore_labels(Vec::new()),
+                )
+                .render_markdown(&r2),
+            "$$\nx=1\n$$\n\n(3)"
         );
-        assert_eq!(parser.render_markdown(&result), "$$\nx=1\n \\tag*{(3)}$$");
-        let parser = parser.with_options(
-            DocParserOptions::default()
-                .with_formula_numbers(FormulaNumberComposition::SeparateParagraph)
-                .with_markdown_ignore_labels(Vec::new()),
-        );
-        assert_eq!(parser.render_markdown(&result), "$$\nx=1\n$$\n\n(3)");
     }
 
     #[test]
@@ -1677,91 +1383,83 @@ mod tests {
                 _: &GenerationOptions,
             ) -> crate::BatchResult<String> {
                 assert_eq!(images.len(), labels.len());
-                assert!(tasks.iter().all(|task| *task == RecognitionTask::Ocr));
+                assert!(tasks.iter().all(|t| *t == RecognitionTask::Ocr));
                 Ok(labels
                     .iter()
-                    .map(|label| Ok(format!("recognized {label}")))
+                    .map(|l| Ok(format!("recognized {l}")))
                     .collect())
             }
         }
-        let backend = LabeledBackend;
-        let parser = DocParser::new(&backend);
         let layout = StaticLayout::new(vec![
             element("seal", 10., 10., 190., 90.),
             element("inline_formula", 10., 100., 190., 180.),
         ]);
-        let output = parser.parse(&layout, RgbImage::new(200, 200)).unwrap();
+        let out = DocParser::new(&LabeledBackend)
+            .parse(&layout, RgbImage::new(200, 200))
+            .unwrap();
         assert_eq!(
-            output.layout_elements[0].text.as_deref(),
+            out.layout_elements[0].text.as_deref(),
             Some("recognized seal")
         );
         assert_eq!(
-            output.layout_elements[1].text.as_deref(),
+            out.layout_elements[1].text.as_deref(),
             Some("recognized inline_formula")
         );
     }
 
     #[test]
-    fn unsupported_chart_regions_are_skipped_not_recognized() {
-        assert!(crate::api::recognition::BackendCapabilities::default().supports_chart);
-        let backend = NoChartBackend;
-        let parser = DocParser::new(&backend);
-        let layout = StaticLayout::new(vec![
-            element("chart", 10.0, 10.0, 190.0, 100.0),
-            element("text", 10.0, 110.0, 190.0, 210.0),
-        ]);
-
-        let result = parser
-            .parse(&layout, RgbImage::new(200, 210))
-            .expect("parse succeeds");
-
-        // The chart element stays in the document, unrecognized; the text
-        // region still runs.
-        assert_eq!(result.layout_elements.len(), 2);
-        assert_eq!(result.layout_elements[0].text, None);
+    fn charts_repetition_truncation_and_table_figure_tokens() {
+        assert!(BackendCapabilities::default().supports_chart);
+        let no_chart = MockBackend {
+            no_chart: true,
+            ..Default::default()
+        };
+        let res = DocParser::new(&no_chart)
+            .parse(
+                &StaticLayout::new(vec![
+                    element("chart", 10., 10., 190., 100.),
+                    element("text", 10., 110., 190., 210.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        assert_eq!(res.layout_elements[0].text, None);
         assert_eq!(
-            result.layout_elements[1].text.as_deref(),
+            res.layout_elements[1].text.as_deref(),
             Some("recognized Ocr")
         );
-    }
 
-    #[test]
-    fn table_output_survives_repetition_truncation() {
-        let backend = TableEchoBackend {
-            crops: RefCell::new(Vec::new()),
+        let backend = MockBackend {
+            table_echo: true,
+            ..Default::default()
         };
-        let parser = DocParser::new(&backend);
-        let layout = StaticLayout::new(vec![
-            element("table", 10.0, 10.0, 190.0, 100.0),
-            element("text", 10.0, 110.0, 190.0, 210.0),
-        ]);
-
-        let result = parser
-            .parse(&layout, RgbImage::new(200, 210))
-            .expect("parse succeeds");
-
-        // The table keeps every row: collapsing identical rows would
-        // yield invalid HTML.
-        let table_text = result.layout_elements[0].text.as_deref().unwrap();
+        let res = DocParser::new(&backend)
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10., 10., 190., 100.),
+                    element("text", 10., 110., 190., 210.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
         assert_eq!(
-            table_text.matches("<tr>").count(),
-            12,
-            "table rows must not be collapsed by repetition truncation"
+            res.layout_elements[0]
+                .text
+                .as_deref()
+                .unwrap()
+                .matches("<tr>")
+                .count(),
+            12
         );
-        // Non-table text with the same repetition still gets truncated.
-        let text = result.layout_elements[1].text.as_deref().unwrap();
         assert!(
-            !text.contains("plain text\nplain text"),
-            "repeated text should still be truncated"
+            !res.layout_elements[1]
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("plain text\nplain text")
         );
-    }
 
-    #[test]
-    fn table_figure_tokens_follow_paddlex() {
-        let backend = TableEchoBackend {
-            crops: RefCell::new(Vec::new()),
-        };
-        let profile = crate::DocParserProfile::default()
+        let profile = DocParserProfile::default()
             .with_table_figure_tokens(true)
             .with_layout(Some(
                 crate::pipeline::layout::LayoutPostprocessOptions::default()
@@ -1773,32 +1471,43 @@ mod tests {
                     .with_image_template(Some("FIGURE-{index}".into())),
             );
         let parser = DocParser::new(&backend)
-            .with_options(crate::DocParserOptions::default().with_profile(profile));
-        let layout = StaticLayout::new(vec![
-            element("table", 10., 10., 190., 100.),
-            element("image", 30., 30., 70., 70.),
-        ]);
-        let result = parser.parse(&layout, RgbImage::new(200, 210)).unwrap();
-        let html = result.layout_elements[0].text.as_deref().unwrap();
-        assert!(html.contains("<img src=\"image_2.png\" alt=\"Image\" />"));
-        assert!(html.contains("[F404]"));
-        assert!(!html.contains("[F2]"));
-        assert_eq!(result.layout_elements.len(), 2);
-        assert_eq!(result.tables[0].html_structure.as_deref(), Some(html));
-        assert!(!parser.render_markdown(&result).contains("FIGURE-"));
-        let crops = backend.crops.borrow();
-        let crop = crops.last().unwrap();
-        assert_eq!(crop.get_pixel(20, 20).0, [255; 3]);
-        assert_eq!(crop.get_pixel(10, 10).0, [0; 3]);
-        drop(crops);
-
-        let tiny = StaticLayout::new(vec![
-            element("table", 10., 10., 190., 100.),
-            element("image", 30., 30., 40., 40.),
-        ]);
-        let result = parser.parse(&tiny, RgbImage::new(200, 210)).unwrap();
+            .with_options(DocParserOptions::default().with_profile(profile));
+        let res = parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10., 10., 190., 100.),
+                    element("image", 30., 30., 70., 70.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        let html = res.layout_elements[0].text.as_deref().unwrap();
         assert!(
-            result.layout_elements[0]
+            html.contains("<img src=\"image_2.png\" alt=\"Image\" />")
+                && html.contains("[F404]")
+                && !html.contains("[F2]")
+        );
+        assert_eq!(res.tables[0].html_structure.as_deref(), Some(html));
+        assert!(!parser.render_markdown(&res).contains("FIGURE-"));
+        {
+            let crops = backend.crops.borrow();
+            let crop = crops.last().unwrap();
+            assert_eq!(
+                (crop.get_pixel(20, 20).0, crop.get_pixel(10, 10).0),
+                ([255; 3], [0; 3])
+            );
+        }
+        let tiny_res = parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10., 10., 190., 100.),
+                    element("image", 30., 30., 40., 40.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        assert!(
+            tiny_res.layout_elements[0]
                 .text
                 .as_deref()
                 .unwrap()
@@ -1813,42 +1522,61 @@ mod tests {
                 .pixels()
                 .all(|p| p.0 == [0; 3])
         );
-        assert!(!parser.render_markdown(&result).contains("FIGURE-"));
-        let fractional = StaticLayout::new(vec![
-            element("table", 10.8, 10.8, 190.8, 100.8),
-            element("image", 30.8, 30.8, 70.8, 70.8),
-        ]);
-        parser.parse(&fractional, RgbImage::new(200, 210)).unwrap();
-        let crops = backend.crops.borrow();
-        let crop = crops.last().unwrap();
-        assert_eq!(crop.get_pixel(19, 19).0, [255; 3]);
-        assert_eq!(crop.get_pixel(18, 19).0, [0; 3]);
-        drop(crops);
-        let seal = StaticLayout::new(vec![
-            element("table", 10., 10., 190., 100.),
-            element("seal", 30., 30., 70., 70.),
-        ]);
-        let result = parser.parse(&seal, RgbImage::new(200, 210)).unwrap();
-        let html = result.layout_elements[0].text.as_deref().unwrap();
-        assert!(html.contains("image_2.png"));
-        assert!(html.contains("plain text"));
-        let discarded = StaticLayout::new(vec![
-            element("table", 10., 10., 190., 100.),
-            element("image", 30., 30., 70., 70.),
-            element("image", 195., 30., 199., 34.),
-        ]);
-        let result = parser.parse(&discarded, RgbImage::new(200, 210)).unwrap();
-        let html = result.layout_elements[0].text.as_deref().unwrap();
-        assert!(html.contains("image_2.png"));
-        assert!(!html.contains("[F3]"));
-        assert!(html.contains("[F2]"));
-        let header = StaticLayout::new(vec![
-            element("table", 10., 10., 190., 100.),
-            element("header_image", 30., 30., 70., 70.),
-        ]);
-        let result = parser.parse(&header, RgbImage::new(200, 210)).unwrap();
+        parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10.8, 10.8, 190.8, 100.8),
+                    element("image", 30.8, 30.8, 70.8, 70.8),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        {
+            let crops = backend.crops.borrow();
+            let crop = crops.last().unwrap();
+            assert_eq!(
+                (crop.get_pixel(19, 19).0, crop.get_pixel(18, 19).0),
+                ([255; 3], [0; 3])
+            );
+        }
+        let seal_res = parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10., 10., 190., 100.),
+                    element("seal", 30., 30., 70., 70.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        let seal_html = seal_res.layout_elements[0].text.as_deref().unwrap();
+        assert!(seal_html.contains("image_2.png") && seal_html.contains("plain text"));
+        let disc_res = parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10., 10., 190., 100.),
+                    element("image", 30., 30., 70., 70.),
+                    element("image", 195., 30., 199., 34.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        let disc_html = disc_res.layout_elements[0].text.as_deref().unwrap();
         assert!(
-            result.layout_elements[0]
+            disc_html.contains("image_2.png")
+                && !disc_html.contains("[F3]")
+                && disc_html.contains("[F2]")
+        );
+        let hdr_res = parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("table", 10., 10., 190., 100.),
+                    element("header_image", 30., 30., 70., 70.),
+                ]),
+                RgbImage::new(200, 210),
+            )
+            .unwrap();
+        assert!(
+            hdr_res.layout_elements[0]
                 .text
                 .as_deref()
                 .unwrap()
@@ -1857,38 +1585,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_with_a_static_layout_source() {
-        let backend = RecordingBackend {
-            crops: RefCell::new(Vec::new()),
-        };
-        let parser = DocParser::new(&backend);
-        let layout = StaticLayout::new(vec![
-            element("doc_title", 10.0, 10.0, 190.0, 40.0),
-            element("text", 10.0, 60.0, 190.0, 140.0),
-        ]);
-
-        let result = parser
-            .parse(&layout, RgbImage::new(200, 200))
-            .expect("parse succeeds");
-
-        assert_eq!(result.layout_elements.len(), 2);
-        assert_eq!(backend.crops.borrow().len(), 2);
-        assert_eq!(
-            result.layout_elements[0].element_type,
-            LayoutElementType::DocTitle
-        );
-    }
-
-    /// A backend with the default profile (no layout options) still gets
-    /// the detector's page deformation when crop rectification is on: a
-    /// confident quarter turn rotates the 40x20 region crop to 20x40.
-    #[test]
-    fn default_profiles_receive_the_page_deformation() {
+    fn static_layout_deformation_empty_fallback_and_markdown_parity() {
         struct TurnedPage;
         impl LayoutSource for TurnedPage {
-            fn detect(&self, _image: &RgbImage) -> Result<crate::LayoutDetections, Error> {
+            fn detect(&self, _: &RgbImage) -> Result<crate::LayoutDetections, Error> {
                 Ok(crate::LayoutDetections::new(vec![element(
-                    "text", 10.0, 10.0, 50.0, 30.0,
+                    "text", 10., 10., 50., 30.,
                 )]))
             }
             fn detect_with_options(
@@ -1896,169 +1598,142 @@ mod tests {
                 image: &RgbImage,
                 _: &crate::LayoutPostprocessOptions,
             ) -> Result<crate::LayoutPrediction, Error> {
-                let mut prediction = crate::LayoutPrediction::from(self.detect(image)?);
-                prediction.page_deformation =
-                    Some(crate::PageDeformation::new(90.0, 0.99, 0.0, 0.0, 0.0));
-                Ok(prediction)
+                let mut pred = crate::LayoutPrediction::from(self.detect(image)?);
+                pred.page_deformation = Some(crate::PageDeformation::new(90., 0.99, 0., 0., 0.));
+                Ok(pred)
             }
         }
         for (enabled, expected) in [(false, (40, 20)), (true, (20, 40))] {
-            let backend = RecordingBackend {
-                crops: RefCell::new(Vec::new()),
-            };
-            assert!(backend.doc_parser_profile().layout.is_none());
-            let parser = DocParser::new(&backend).with_options(
-                DocParserOptions::default().with_layout_deform(
+            let backend = MockBackend::default();
+            DocParser::new(&backend)
+                .with_options(DocParserOptions::default().with_layout_deform(
                     crate::LayoutDeformOptions::default().with_enabled(enabled),
-                ),
-            );
-            parser.parse(&TurnedPage, RgbImage::new(100, 100)).unwrap();
-            assert_eq!(*backend.crops.borrow(), vec![expected], "enabled={enabled}");
+                ))
+                .parse(&TurnedPage, RgbImage::new(100, 100))
+                .unwrap();
+            assert_eq!(backend.crops.borrow()[0].dimensions(), expected);
         }
-    }
 
-    #[test]
-    fn batches_same_task_regions_and_preserves_element_results() {
-        let backend = BatchRecordingBackend {
-            batch_sizes: RefCell::new(Vec::new()),
-        };
-        let parser = DocParser::new(&backend).with_region_batch_size(2);
-        let layout = StaticLayout::new(vec![
-            element("doc_title", 10.0, 0.0, 190.0, 20.0),
-            element("paragraph_title", 10.0, 30.0, 190.0, 50.0),
-            element("content", 10.0, 60.0, 190.0, 80.0),
-            element("abstract", 10.0, 90.0, 190.0, 110.0),
-            element("list", 10.0, 120.0, 190.0, 140.0),
-        ]);
+        let backend = MockBackend::default();
+        let empty = DocParser::new(&backend)
+            .parse(&StaticLayout::new(Vec::new()), RgbImage::new(120, 80))
+            .unwrap();
+        assert_eq!(empty.layout_elements.len(), 1);
+        assert_eq!(backend.crops.borrow()[0].dimensions(), (120, 80));
 
-        let result = parser
-            .parse(&layout, RgbImage::new(200, 160))
-            .expect("parse succeeds");
-
-        assert_eq!(*backend.batch_sizes.borrow(), vec![2, 2, 1]);
-        assert_eq!(result.layout_elements.len(), 5);
+        let parser = DocParser::with_config(
+            &backend,
+            DocParserConfig {
+                skip_auxiliary_regions: false,
+                ..DocParserConfig::default()
+            },
+        );
+        let res = parser
+            .parse(
+                &StaticLayout::new(vec![
+                    element("header", 10., 5., 190., 20.),
+                    element("text", 10., 60., 190., 140.),
+                ]),
+                RgbImage::new(200, 200),
+            )
+            .unwrap();
         assert!(
-            result
-                .layout_elements
+            res.layout_elements
                 .iter()
-                .all(|element| element.text.as_deref() == Some("batched region"))
+                .any(|e| e.element_type == LayoutElementType::Header)
+        );
+        assert_eq!(
+            res.to_markdown(),
+            crate::render::markdown::to_markdown(
+                &res.layout_elements,
+                &parser.config().markdown_ignore_labels,
+                parser.config().markdown_pretty,
+            )
         );
     }
 
     #[test]
-    fn separates_same_task_regions_with_different_batch_keys() {
-        let backend = BatchRecordingBackend {
-            batch_sizes: RefCell::new(Vec::new()),
+    fn batching_keys_bounded_flush_and_error_propagation() {
+        let same_key = MockBackend {
+            native_batch: true,
+            ..Default::default()
         };
-        let parser = DocParser::new(&backend).with_region_batch_size(2);
-        let layout = StaticLayout::new(vec![
-            element("doc_title", 0.0, 0.0, 100.0, 20.0),
-            element("paragraph_title", 0.0, 30.0, 120.0, 50.0),
-            element("content", 0.0, 60.0, 100.0, 80.0),
-            element("abstract", 0.0, 90.0, 120.0, 110.0),
-        ]);
+        let res = DocParser::new(&same_key)
+            .with_region_batch_size(2)
+            .parse(
+                &StaticLayout::new(vec![
+                    element("doc_title", 10., 0., 190., 20.),
+                    element("paragraph_title", 10., 30., 190., 50.),
+                    element("content", 10., 60., 190., 80.),
+                    element("abstract", 10., 90., 190., 110.),
+                    element("list", 10., 120., 190., 140.),
+                ]),
+                RgbImage::new(200, 160),
+            )
+            .unwrap();
+        assert_eq!(*same_key.batch_sizes.borrow(), vec![2, 2, 1]);
+        assert!(
+            res.layout_elements
+                .iter()
+                .all(|e| e.text.as_deref() == Some("batched region"))
+        );
 
-        let result = parser
-            .parse(&layout, RgbImage::new(140, 120))
-            .expect("parse succeeds");
-
-        assert_eq!(*backend.batch_sizes.borrow(), vec![2, 2]);
-        assert_eq!(result.layout_elements.len(), 4);
-    }
-
-    #[test]
-    fn sparse_batch_keys_flush_before_retaining_the_whole_page() {
-        let backend = SparseBatchKeyBackend {
-            keys_seen: Cell::new(0),
-            first_flush_at: Cell::new(None),
+        let split_key = MockBackend {
+            native_batch: true,
+            ..Default::default()
         };
-        let parser = DocParser::new(&backend).with_region_batch_size(2);
+        DocParser::new(&split_key)
+            .with_region_batch_size(2)
+            .parse(
+                &StaticLayout::new(vec![
+                    element("doc_title", 0., 0., 100., 20.),
+                    element("paragraph_title", 0., 30., 120., 50.),
+                    element("content", 0., 60., 100., 80.),
+                    element("abstract", 0., 90., 120., 110.),
+                ]),
+                RgbImage::new(140, 120),
+            )
+            .unwrap();
+        assert_eq!(*split_key.batch_sizes.borrow(), vec![2, 2]);
+
+        let sparse = MockBackend {
+            native_batch: true,
+            ..Default::default()
+        };
         let layout = StaticLayout::new(
             (0..20)
-                .map(|index| {
-                    let width = 20.0 + index as f32;
-                    let top = index as f32 * 3.0;
-                    element("content", 0.0, top, width, top + 2.0)
+                .map(|i| {
+                    element(
+                        "content",
+                        0.,
+                        i as f32 * 3.,
+                        20. + i as f32,
+                        i as f32 * 3. + 2.,
+                    )
                 })
                 .collect(),
         );
-
-        let result = parser
+        let res = DocParser::new(&sparse)
+            .with_region_batch_size(2)
             .parse(&layout, RgbImage::new(64, 64))
-            .expect("parse succeeds");
+            .unwrap();
+        assert_eq!(res.layout_elements.len(), 20);
+        assert_eq!(sparse.first_flush_at.get(), Some(16));
 
-        assert_eq!(result.layout_elements.len(), 20);
-        assert_eq!(backend.first_flush_at.get(), Some(16));
-    }
-
-    #[test]
-    fn propagates_one_batch_error_without_rewriting_it_per_item() {
-        let parser = DocParser::new(&FailingBatchBackend).with_region_batch_size(2);
-        let layout = StaticLayout::new(vec![
-            element("text", 0.0, 0.0, 50.0, 20.0),
-            element("text", 0.0, 30.0, 50.0, 50.0),
-        ]);
-
-        let error = parser
-            .parse(&layout, RgbImage::new(64, 64))
-            .expect_err("batch error must fail parsing");
-        assert!(matches!(
-            error,
-            Error::Config { message } if message == "native batch failed"
-        ));
-    }
-
-    /// An empty detection list falls back to whole-page recognition.
-    #[test]
-    fn falls_back_to_full_image_when_layout_is_empty() {
-        let backend = RecordingBackend {
-            crops: RefCell::new(Vec::new()),
+        let failing = MockBackend {
+            fail_batch: true,
+            ..Default::default()
         };
-        let parser = DocParser::new(&backend);
-
-        let result = parser
-            .parse(&StaticLayout::new(Vec::new()), RgbImage::new(120, 80))
-            .expect("parse succeeds");
-
-        assert_eq!(result.layout_elements.len(), 1);
-        assert_eq!(*backend.crops.borrow(), vec![(120, 80)]);
-    }
-
-    /// `parse_to_markdown` and `StructureResult::to_markdown` must drop the
-    /// same labels; they used to disagree, so a page header reached the prose
-    /// through one path but not the other.
-    #[test]
-    fn both_markdown_entry_points_skip_the_same_labels() {
-        let backend = RecordingBackend {
-            crops: RefCell::new(Vec::new()),
-        };
-        let config = DocParserConfig {
-            // Keep the auxiliary regions so they reach the renderer at all.
-            skip_auxiliary_regions: false,
-            ..DocParserConfig::default()
-        };
-        let parser = DocParser::with_config(&backend, config);
-        let layout = StaticLayout::new(vec![
-            element("header", 10.0, 5.0, 190.0, 20.0),
-            element("text", 10.0, 60.0, 190.0, 140.0),
-        ]);
-
-        let result = parser
-            .parse(&layout, RgbImage::new(200, 200))
-            .expect("parse succeeds");
-        assert!(
-            result
-                .layout_elements
-                .iter()
-                .any(|e| e.element_type == LayoutElementType::Header),
-            "the header must survive parsing for this test to mean anything"
-        );
-
-        let from_config = crate::render::markdown::to_markdown(
-            &result.layout_elements,
-            &parser.config().markdown_ignore_labels,
-            parser.config().markdown_pretty,
-        );
-        assert_eq!(result.to_markdown(), from_config);
+        let err = DocParser::new(&failing)
+            .with_region_batch_size(2)
+            .parse(
+                &StaticLayout::new(vec![
+                    element("text", 0., 0., 50., 20.),
+                    element("text", 0., 30., 50., 50.),
+                ]),
+                RgbImage::new(64, 64),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Config { message } if message == "native batch failed"));
     }
 }

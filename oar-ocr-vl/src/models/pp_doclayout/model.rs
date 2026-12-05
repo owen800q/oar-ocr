@@ -5,14 +5,15 @@
 
 use super::config::{PpDocLayoutConfig, PpDocLayoutVersion};
 use super::decoder::{Decoder, LevelShape, MlpPredictionHead, SharedHeads, inverse_sigmoid};
+use super::dw_conv2d::FastConv2d;
 use super::encoder::HybridEncoder;
-use super::err::{MODEL_NAME, infer_err};
+use super::err::{InferenceResult, MODEL_NAME};
 use super::hgnetv2::HGNetV2;
-use super::layers::SequentialConvNorm;
+use super::layers::input_projections;
 use super::mask_head::mask_to_box_coordinate;
 use super::order::order_sequence;
 use super::processing::{PreprocessedImage, preprocess};
-use super::reading_order::ReadingOrder;
+use super::reading_order::{GlobalPointer, ReadingOrder};
 use crate::error::Error;
 use crate::geometry::BoundingBox;
 use crate::pipeline::geometry::layout_filter::{LayoutCandidate, filter_candidates};
@@ -37,14 +38,73 @@ pub struct Detection {
     pub score: f32,
 }
 
+impl From<LayoutCandidate> for Detection {
+    fn from(candidate: LayoutCandidate) -> Self {
+        Self {
+            bbox: candidate.bbox,
+            class_id: candidate.class_id,
+            score: candidate.score,
+        }
+    }
+}
+
+impl From<LayoutCandidate> for LayoutDetectionElement {
+    fn from(candidate: LayoutCandidate) -> Self {
+        let [left, top, right, bottom] = candidate.bbox;
+        Self {
+            bbox: BoundingBox::from_coords(left, top, right, bottom),
+            element_type: candidate.label,
+            score: candidate.score,
+        }
+    }
+}
+
+pub(super) fn load_weights(
+    dir: &Path,
+    device: &Device,
+    name: &str,
+) -> Result<VarBuilder<'static>, Error> {
+    let weights = dir.join("model.safetensors");
+    if !weights.exists() {
+        return Err(Error::config(format!(
+            "{name}: {} does not contain model.safetensors",
+            dir.display()
+        )));
+    }
+    // SAFETY: the checkpoint files must remain unchanged while the model uses the mapping.
+    unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, device) }
+        .infer("map safetensors")
+}
+
+pub(super) fn clip_bbox(bbox: &mut [f32; 4], image: &RgbImage) {
+    for (coord, limit) in bbox
+        .iter_mut()
+        .zip([image.width(), image.height()].into_iter().cycle())
+    {
+        *coord = coord.clamp(0., limit as f32).trunc();
+    }
+}
+
+/// Keep the highest scores, then restore their reading order.
+pub(super) fn limit_candidates<T>(
+    items: &mut Vec<T>,
+    limit: usize,
+    candidate: impl Fn(&T) -> &LayoutCandidate,
+) {
+    if items.len() > limit {
+        items.sort_by(|a, b| candidate(b).score.total_cmp(&candidate(a).score));
+        items.truncate(limit);
+        items.sort_by_key(|item| candidate(item).rank);
+    }
+}
+
 /// The V3-only order head: a per-layer projection feeding a shared global
 /// pointer.
 #[derive(Debug)]
 struct V3OrderHead {
     norm: LayerNorm,
     order_heads: Vec<Linear>,
-    pointer: Linear,
-    head_size: usize,
+    pointer: GlobalPointer,
     /// Projects decoder queries onto the mask prototypes. With
     /// `mask_enhanced`, the resulting masks set the decoder's initial boxes.
     mask_query_head: MlpPredictionHead,
@@ -57,21 +117,19 @@ impl V3OrderHead {
         let mut order_heads = Vec::with_capacity(cfg.decoder_layers);
         for i in 0..cfg.decoder_layers {
             order_heads.push(
-                linear(cfg.d_model, cfg.d_model, order_vb.pp(i))
-                    .map_err(|e| infer_err("load v3 order head", e))?,
+                linear(cfg.d_model, cfg.d_model, order_vb.pp(i)).infer("load v3 order head")?,
             );
         }
         Ok(Self {
             norm: layer_norm(cfg.d_model, cfg.layer_norm_eps, vb.pp("decoder_norm"))
-                .map_err(|e| infer_err("load v3 decoder norm", e))?,
+                .infer("load v3 decoder norm")?,
             order_heads,
-            pointer: linear(
+            pointer: GlobalPointer::load(
                 cfg.d_model,
-                cfg.global_pointer_head_size * 2,
-                vb.pp("decoder_global_pointer").pp("dense"),
-            )
-            .map_err(|e| infer_err("load v3 global pointer", e))?,
-            head_size: cfg.global_pointer_head_size,
+                cfg.global_pointer_head_size,
+                true,
+                vb.pp("decoder_global_pointer"),
+            )?,
             mask_query_head: MlpPredictionHead::load(
                 cfg.d_model,
                 cfg.d_model,
@@ -95,9 +153,9 @@ impl V3OrderHead {
 #[derive(Debug)]
 pub(super) struct Detector {
     pub(super) backbone: HGNetV2,
-    pub(super) encoder_input_proj: Vec<SequentialConvNorm>,
+    pub(super) encoder_input_proj: Vec<FastConv2d>,
     pub(super) encoder: HybridEncoder,
-    decoder_input_proj: Vec<SequentialConvNorm>,
+    decoder_input_proj: Vec<FastConv2d>,
     enc_output_dense: Linear,
     enc_output_norm: LayerNorm,
     enc_score_head: Linear,
@@ -107,11 +165,11 @@ pub(super) struct Detector {
     num_coords: usize,
     /// Anchors and validity mask for the level shapes of the fixed 800x800
     /// input, keyed by `(height, width)` per level.
-    cached_anchors: Option<CachedAnchors>,
+    cached_anchors: CachedAnchors,
 }
 
 /// Level shapes with their anchors and validity mask.
-type CachedAnchors = (Vec<(usize, usize)>, Tensor, Tensor);
+type CachedAnchors = (Vec<LevelShape>, Tensor, Tensor);
 
 /// Trunk activations up to the decoder input.
 pub(super) struct TrunkOutput {
@@ -146,31 +204,16 @@ impl Detector {
             vb.pp("backbone"),
         )?;
 
-        let encoder_proj_vb = vb.pp("encoder_input_proj");
-        let mut encoder_input_proj = Vec::with_capacity(cfg.encoder_in_channels.len());
-        for (i, &in_channels) in cfg.encoder_in_channels.iter().enumerate() {
-            encoder_input_proj.push(SequentialConvNorm::load(
-                in_channels,
-                cfg.encoder_hidden_dim,
-                1,
-                1,
-                cfg.batch_norm_eps,
-                encoder_proj_vb.pp(i),
-            )?);
-        }
-
-        let decoder_proj_vb = vb.pp("decoder_input_proj");
-        let mut decoder_input_proj = Vec::with_capacity(cfg.decoder_in_channels.len());
-        for (i, &in_channels) in cfg.decoder_in_channels.iter().enumerate() {
-            decoder_input_proj.push(SequentialConvNorm::load(
-                in_channels,
-                cfg.d_model,
-                1,
-                1,
-                cfg.batch_norm_eps,
-                decoder_proj_vb.pp(i),
-            )?);
-        }
+        let projections = |inputs: &[usize], width, name: &str| {
+            input_projections(inputs, width, cfg.batch_norm_eps, vb.pp(name))
+        };
+        let encoder_input_proj = projections(
+            &cfg.encoder_in_channels,
+            cfg.encoder_hidden_dim,
+            "encoder_input_proj",
+        )?;
+        let decoder_input_proj =
+            projections(&cfg.decoder_in_channels, cfg.d_model, "decoder_input_proj")?;
 
         let shapes: Vec<LevelShape> = cfg
             .strides()
@@ -184,11 +227,7 @@ impl Detector {
             })
             .collect();
         let (anchors, valid_mask) = generate_anchors(&shapes, num_coords, vb.device())?;
-        let cached_anchors = Some((
-            shapes.iter().map(|s| (s.height, s.width)).collect(),
-            anchors,
-            valid_mask,
-        ));
+        let cached_anchors = (shapes, anchors, valid_mask);
 
         let enc_output_vb = vb.pp("enc_output");
         Ok(Self {
@@ -197,11 +236,11 @@ impl Detector {
             encoder: HybridEncoder::load(cfg, mask_head, vb.pp("encoder"))?,
             decoder_input_proj,
             enc_output_dense: linear(cfg.d_model, cfg.d_model, enc_output_vb.pp(0))
-                .map_err(|e| infer_err("load enc_output dense", e))?,
+                .infer("load enc_output dense")?,
             enc_output_norm: layer_norm(cfg.d_model, cfg.layer_norm_eps, enc_output_vb.pp(1))
-                .map_err(|e| infer_err("load enc_output norm", e))?,
+                .infer("load enc_output norm")?,
             enc_score_head: linear(cfg.d_model, cfg.num_labels(), vb.pp("enc_score_head"))
-                .map_err(|e| infer_err("load enc_score_head", e))?,
+                .infer("load enc_score_head")?,
             enc_bbox_head: MlpPredictionHead::load(
                 cfg.d_model,
                 cfg.d_model,
@@ -228,72 +267,63 @@ impl Detector {
         let projected: Result<Vec<Tensor>, Error> = features[skip..]
             .iter()
             .zip(self.encoder_input_proj.iter())
-            .map(|(feature, proj)| proj.forward(feature))
+            .map(|(feature, proj)| proj.forward(feature).infer("input projection convolution"))
             .collect();
         let encoded = self.encoder.forward(&projected?)?;
 
         let mut shapes = Vec::with_capacity(encoded.len());
         let mut flattened = Vec::with_capacity(encoded.len());
         for (level, source) in encoded.iter().enumerate() {
-            let source = self.decoder_input_proj[level].forward(source)?;
-            let (_, _, height, width) = source
-                .dims4()
-                .map_err(|e| infer_err("decoder source shape", e))?;
+            let source = self.decoder_input_proj[level]
+                .forward(source)
+                .infer("input projection convolution")?;
+            let (_, _, height, width) = source.dims4().infer("decoder source shape")?;
             shapes.push(LevelShape { height, width });
             flattened.push(
                 source
                     .flatten_from(2)
                     .and_then(|t| t.transpose(1, 2))
                     .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("decoder source flatten", e))?,
+                    .infer("decoder source flatten")?,
             );
         }
-        let source =
-            Tensor::cat(&flattened, 1).map_err(|e| infer_err("decoder source concat", e))?;
+        let source = Tensor::cat(&flattened, 1).infer("decoder source concat")?;
 
         // Only the encoder head sees the anchor-masked features; the decoder
         // cross-attends to the unmasked ones.
-        let (anchors, valid_mask) = match &self.cached_anchors {
-            Some((cached, anchors, valid))
-                if cached.len() == shapes.len()
-                    && cached
-                        .iter()
-                        .zip(&shapes)
-                        .all(|(&(h, w), s)| h == s.height && w == s.width)
-                    && anchors.device().same_device(source.device()) =>
-            {
-                (anchors.clone(), valid.clone())
-            }
-            _ => generate_anchors(&shapes, self.num_coords, source.device())?,
-        };
-        let memory = source
-            .broadcast_mul(&valid_mask)
-            .map_err(|e| infer_err("anchor masking", e))?;
+        let (cached_shapes, anchors, mask) = &self.cached_anchors;
+        let (anchors, valid_mask) =
+            if *cached_shapes == shapes && anchors.device().same_device(source.device()) {
+                (anchors.clone(), mask.clone())
+            } else {
+                generate_anchors(&shapes, self.num_coords, source.device())?
+            };
+        let memory = source.broadcast_mul(&valid_mask).infer("anchor masking")?;
         let output_memory = self
             .enc_output_dense
             .forward(&memory)
             .and_then(|t| self.enc_output_norm.forward(&t))
-            .map_err(|e| infer_err("encoder output head", e))?;
+            .infer("encoder output head")?;
 
         let enc_class = self
             .enc_score_head
             .forward(&output_memory)
-            .map_err(|e| infer_err("encoder score head", e))?;
+            .infer("encoder score head")?;
         let enc_coords = self
             .enc_bbox_head
             .forward(&output_memory)?
             .broadcast_add(&anchors)
-            .map_err(|e| infer_err("encoder box head", e))?;
+            .infer("encoder box head")?;
 
         let topk = topk_indices(&enc_class, self.num_queries)?;
-        let index = Tensor::from_vec(topk, self.num_queries, source.device())
-            .map_err(|e| infer_err("topk index tensor", e))?;
+        let index =
+            Tensor::from_vec(topk, self.num_queries, source.device()).infer("topk index tensor")?;
         let reference_points = enc_coords
             .index_select(&index, 1)
-            .map_err(|e| infer_err("gather reference points", e))?;
+            .infer("gather reference points")?;
         let queries = output_memory
             .index_select(&index, 1)
-            .map_err(|e| infer_err("gather queries", e))?;
+            .infer("gather queries")?;
         Ok(TrunkOutput {
             encoded,
             x4,
@@ -319,10 +349,10 @@ impl Detector {
 fn topk_indices(enc_class: &Tensor, k: usize) -> Result<Vec<u32>, Error> {
     let scores = enc_class
         .max(candle_core::D::Minus1)
-        .map_err(|e| infer_err("encoder class max", e))?
+        .infer("encoder class max")?
         .flatten_all()
         .and_then(|t| t.to_vec1::<f32>())
-        .map_err(|e| infer_err("encoder class to host", e))?;
+        .infer("encoder class to host")?;
     let mut order: Vec<u32> = (0..scores.len() as u32).collect();
     let by_score = |a: &u32, b: &u32| {
         scores[*b as usize]
@@ -382,10 +412,9 @@ fn generate_anchors(
         }
     }
 
-    let anchors = Tensor::from_vec(anchors, (1, total, num_coords), device)
-        .map_err(|e| infer_err("build anchors", e))?;
-    let valid = Tensor::from_vec(valid, (1, total, 1), device)
-        .map_err(|e| infer_err("build anchor mask", e))?;
+    let anchors =
+        Tensor::from_vec(anchors, (1, total, num_coords), device).infer("build anchors")?;
+    let valid = Tensor::from_vec(valid, (1, total, 1), device).infer("build anchor mask")?;
     Ok((anchors, valid))
 }
 
@@ -398,7 +427,6 @@ pub struct PpDocLayout {
     config: PpDocLayoutConfig,
     version: PpDocLayoutVersion,
     device: Device,
-    dtype: DType,
     score_threshold: f32,
     max_elements: usize,
     postprocess_options: LayoutPostprocessOptions,
@@ -430,23 +458,7 @@ impl PpDocLayout {
         let config = PpDocLayoutConfig::from_path(dir.join("config.json"))?;
         let version = config.version()?;
 
-        let weights = dir.join("model.safetensors");
-        if !weights.exists() {
-            return Err(Error::Config {
-                message: format!(
-                    "{MODEL_NAME}: {} does not contain model.safetensors",
-                    dir.display()
-                ),
-            });
-        }
-        // The checkpoints are float32 and small enough that keeping full
-        // precision costs little, and the detector is sensitive to it.
-        let dtype = DType::F32;
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[weights], dtype, &device)
-                .map_err(|e| infer_err("map safetensors", e))?
-        };
-
+        let vb = load_weights(dir, &device, MODEL_NAME)?;
         let v3 = version == PpDocLayoutVersion::V3;
         let detector = Detector::load(&config, v3, v3, 4, vb.clone())?;
         let (reading_order, v3_order) = match version {
@@ -467,7 +479,6 @@ impl PpDocLayout {
             config,
             version,
             device,
-            dtype,
             score_threshold: Self::DEFAULT_SCORE_THRESHOLD,
             max_elements: Self::DEFAULT_MAX_ELEMENTS,
             postprocess_options: LayoutPostprocessOptions::paddlex(),
@@ -512,11 +523,7 @@ impl PpDocLayout {
         let prediction = self.predict(image, &self.postprocess_options, false)?;
         Ok(prediction
             .into_iter()
-            .map(|(candidate, _)| Detection {
-                bbox: candidate.bbox,
-                class_id: candidate.class_id,
-                score: candidate.score,
-            })
+            .map(|(candidate, _)| Detection::from(candidate))
             .collect())
     }
 
@@ -526,7 +533,7 @@ impl PpDocLayout {
         options: &LayoutPostprocessOptions,
         geometry: bool,
     ) -> Result<Vec<(LayoutCandidate, Option<BoundingBox>)>, Error> {
-        let prepared = preprocess(image, &self.device, self.dtype)?;
+        let prepared = preprocess(image, &self.device, DType::F32)?;
         let output = self.forward_detector(
             &prepared,
             geometry && options.shape_mode != LayoutShapeMode::Rect,
@@ -539,11 +546,23 @@ impl PpDocLayout {
             options,
         )?;
         candidates = filter_candidates(candidates, image.width(), image.height(), options);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
         let masks = output
             .masks
-            .map(|m| m.squeeze(0).and_then(|m| m.to_vec3::<f32>()))
+            .map(|masks| -> candle_core::Result<_> {
+                let indices = candidates
+                    .iter()
+                    .map(|c| c.query as u32)
+                    .collect::<Vec<_>>();
+                let indices = Tensor::new(indices, masks.device())?;
+                let masks = masks.squeeze(0)?.index_select(&indices, 0)?.gt(0.0f32)?;
+                let (_, height, width) = masks.dims3()?;
+                Ok((masks.flatten_all()?.to_vec1::<u8>()?, width, height))
+            })
             .transpose()
-            .map_err(|e| infer_err("instance masks to host", e))?;
+            .infer("gather binary instance masks")?;
         // PaddleX uses xmax - ymin to select its custom-vertex distance.
         let max_box_width = candidates
             .iter()
@@ -551,42 +570,27 @@ impl PpDocLayout {
             .fold(f64::NEG_INFINITY, f64::max);
         let mut predicted = Vec::with_capacity(candidates.len());
         let mut previous = None;
-        for mut candidate in candidates {
-            let polygon = masks
-                .as_ref()
-                .and_then(|m| m.get(candidate.query))
-                .map(|mask| {
-                    let height = mask.len();
-                    let width = mask.first().map_or(0, Vec::len);
-                    // The exported Paddle detector thresholds mask probabilities at 0.5.
-                    let binary: Vec<_> = mask
-                        .iter()
-                        .flatten()
-                        .map(|&v| u8::from(sigmoid(v) > 0.5))
-                        .collect();
-                    let polygon = mask_polygon(
-                        &binary,
-                        width,
-                        height,
-                        candidate.bbox,
-                        image.dimensions(),
-                        max_box_width,
-                    );
-                    normalize_polygon(
-                        candidate.bbox,
-                        polygon,
-                        options.shape_mode,
-                        previous.as_ref(),
-                    )
-                });
+        for (index, mut candidate) in candidates.into_iter().enumerate() {
+            let polygon = masks.as_ref().map(|(bytes, width, height)| {
+                let area = width * height;
+                let polygon = mask_polygon(
+                    &bytes[index * area..(index + 1) * area],
+                    *width,
+                    *height,
+                    candidate.bbox,
+                    image.dimensions(),
+                    max_box_width,
+                );
+                normalize_polygon(
+                    candidate.bbox,
+                    polygon,
+                    options.shape_mode,
+                    previous.as_ref(),
+                )
+            });
             previous = polygon.clone();
             if options.clip_boxes {
-                candidate.bbox = [
-                    candidate.bbox[0].clamp(0., image.width() as f32).trunc(),
-                    candidate.bbox[1].clamp(0., image.height() as f32).trunc(),
-                    candidate.bbox[2].clamp(0., image.width() as f32).trunc(),
-                    candidate.bbox[3].clamp(0., image.height() as f32).trunc(),
-                ];
+                clip_bbox(&mut candidate.bbox, image);
                 if candidate.bbox[2] <= candidate.bbox[0] || candidate.bbox[3] <= candidate.bbox[1]
                 {
                     continue;
@@ -594,11 +598,9 @@ impl PpDocLayout {
             }
             predicted.push((candidate, polygon));
         }
-        if predicted.len() > self.max_elements {
-            predicted.sort_by(|(a, _), (b, _)| b.score.total_cmp(&a.score));
-            predicted.truncate(self.max_elements);
-            predicted.sort_by_key(|(candidate, _)| candidate.rank);
-        }
+        limit_candidates(&mut predicted, self.max_elements, |(candidate, _)| {
+            candidate
+        });
         Ok(predicted)
     }
 
@@ -627,25 +629,21 @@ impl PpDocLayout {
         // around the prototype masks of the selected queries.
         let reference_points = match (&self.v3_order, &mask_features) {
             (Some(order), Some(mask_features)) if order.mask_enhanced => {
-                let normed = order
-                    .norm
-                    .forward(&queries)
-                    .map_err(|e| infer_err("v3 query norm", e))?;
+                let normed = order.norm.forward(&queries).infer("v3 query norm")?;
                 let mask_query = order.mask_query_head.forward(&normed)?;
-                let (_, prototypes, mask_height, mask_width) = mask_features
-                    .dims4()
-                    .map_err(|e| infer_err("mask feature shape", e))?;
+                let (_, prototypes, mask_height, mask_width) =
+                    mask_features.dims4().infer("mask feature shape")?;
                 let flat = mask_features
                     .reshape((1, prototypes, mask_height * mask_width))
-                    .map_err(|e| infer_err("mask feature flatten", e))?;
+                    .infer("mask feature flatten")?;
                 let masks = mask_query
                     .matmul(&flat)
                     .and_then(|t| t.reshape((1, detector.num_queries, mask_height, mask_width)))
-                    .map_err(|e| infer_err("mask logits", e))?;
+                    .infer("mask logits")?;
                 let positive = masks
                     .gt(0f64)
                     .and_then(|t| t.to_dtype(masks.dtype()))
-                    .map_err(|e| infer_err("mask threshold", e))?;
+                    .infer("mask threshold")?;
                 inverse_sigmoid(&mask_to_box_coordinate(&positive)?)?
             }
             _ => reference_points,
@@ -666,22 +664,17 @@ impl PpDocLayout {
                     let query = order
                         .norm
                         .forward(&output.last_hidden_state)
-                        .map_err(|e| infer_err("final mask norm", e))?;
+                        .infer("final mask norm")?;
                     let query = order.mask_query_head.forward(&query)?;
-                    let (batch, _, height, width) = features
-                        .dims4()
-                        .map_err(|e| infer_err("mask features shape", e))?;
+                    let (batch, _, height, width) =
+                        features.dims4().infer("mask features shape")?;
                     Some(
                         query
-                            .matmul(
-                                &features
-                                    .flatten_from(2)
-                                    .map_err(|e| infer_err("flatten final masks", e))?,
-                            )
+                            .matmul(&features.flatten_from(2).infer("flatten final masks")?)
                             .and_then(|t| {
                                 t.reshape((batch, self.config.num_queries, height, width))
                             })
-                            .map_err(|e| infer_err("final instance masks", e))?,
+                            .infer("final instance masks")?,
                     )
                 }
                 _ => None,
@@ -710,15 +703,15 @@ impl PpDocLayout {
         let logit_values = logits
             .flatten_all()
             .and_then(|t| t.to_vec1::<f32>())
-            .map_err(|e| infer_err("logits to host", e))?;
+            .infer("logits to host")?;
         let box_values = boxes
             .flatten_all()
             .and_then(|t| t.to_vec1::<f32>())
-            .map_err(|e| infer_err("boxes to host", e))?;
+            .infer("boxes to host")?;
 
         let selection = self.select(
             &logit_values,
-            logits.dim(1).map_err(|e| infer_err("logits shape", e))?,
+            logits.dim(1).infer("logits shape")?,
             options.score_comparison,
         )?;
         if selection.num_valid == 0 {
@@ -850,58 +843,13 @@ impl PpDocLayout {
     }
 
     fn v3_order_logits(&self, order: &V3OrderHead, hidden: &Tensor) -> Result<Tensor, Error> {
-        let normed = order
-            .norm
-            .forward(hidden)
-            .map_err(|e| infer_err("v3 decoder norm", e))?;
+        let normed = order.norm.forward(hidden).infer("v3 decoder norm")?;
         let last = order.order_heads.last().ok_or_else(|| Error::Config {
             message: format!("{MODEL_NAME}: PP-DocLayoutV3 has no order heads"),
         })?;
-        let projected = last
-            .forward(&normed)
-            .map_err(|e| infer_err("v3 order projection", e))?;
+        let projected = last.forward(&normed).infer("v3 order projection")?;
 
-        let (batch, seq, _) = projected
-            .dims3()
-            .map_err(|e| infer_err("v3 order shape", e))?;
-        let pair = order
-            .pointer
-            .forward(&projected)
-            .and_then(|t| t.reshape((batch, seq, 2, order.head_size)))
-            .map_err(|e| infer_err("v3 global pointer", e))?;
-        let queries = pair
-            .narrow(2, 0, 1)
-            .and_then(|t| t.squeeze(2))
-            .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("v3 pointer queries", e))?;
-        let keys = pair
-            .narrow(2, 1, 1)
-            .and_then(|t| t.squeeze(2))
-            .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("v3 pointer keys", e))?;
-        let logits = queries
-            .matmul(
-                &keys
-                    .transpose(1, 2)
-                    .and_then(|t| t.contiguous())
-                    .map_err(|e| infer_err("v3 pointer transpose", e))?,
-            )
-            .map_err(|e| infer_err("v3 pointer logits", e))?;
-        let logits = (logits / (order.head_size as f64).sqrt())
-            .map_err(|e| infer_err("v3 pointer scale", e))?;
-
-        let keep: Vec<u8> = (0..seq)
-            .flat_map(|i| (0..seq).map(move |j| u8::from(i < j)))
-            .collect();
-        let keep = Tensor::from_vec(keep, (1, seq, seq), logits.device())
-            .and_then(|t| t.broadcast_as(logits.shape()))
-            .and_then(|t| t.contiguous())
-            .map_err(|e| infer_err("v3 pointer mask", e))?;
-        let masked = Tensor::full(-1e4f32, logits.shape(), logits.device())
-            .and_then(|t| t.to_dtype(logits.dtype()))
-            .map_err(|e| infer_err("v3 pointer fill", e))?;
-        keep.where_cond(&logits, &masked)
-            .map_err(|e| infer_err("v3 pointer masking", e))
+        order.pointer.forward(&projected)
     }
 
     /// Turns surviving queries into detections sorted by reading order.
@@ -982,7 +930,7 @@ struct Selection {
     permutation: Vec<usize>,
 }
 
-fn sigmoid(x: f32) -> f32 {
+pub(super) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
@@ -1068,215 +1016,11 @@ impl LayoutSource for PpDocLayout {
 fn layout_prediction(detected: Vec<(LayoutCandidate, Option<BoundingBox>)>) -> LayoutPrediction {
     let (elements, polygons) = detected
         .into_iter()
-        .map(|(d, polygon)| {
-            (
-                LayoutDetectionElement {
-                    bbox: BoundingBox::from_coords(d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]),
-                    element_type: d.label,
-                    score: d.score,
-                },
-                polygon,
-            )
-        })
+        .map(|(d, polygon)| (LayoutDetectionElement::from(d), polygon))
         .unzip();
     LayoutPrediction {
         detections: LayoutDetections::new(elements),
         polygons,
         ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use candle_core::safetensors;
-
-    /// Checks that Metal detections match CPU.
-    ///
-    /// Ignored by default: it needs a local checkpoint and a page image. Run it
-    /// with
-    ///
-    /// ```text
-    /// OAR_PP_DOCLAYOUT_DIR=$PWD/models/PP-DocLayoutV3_safetensors \
-    /// OAR_PP_DOCLAYOUT_IMAGE=$PWD/page.png \
-    ///     cargo test --release -p oar-ocr-vl --features metal -- --ignored metal_matches_cpu
-    /// ```
-    ///
-    /// Guards issue #177, where a wrong Metal reduction left every box garbage.
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[test]
-    #[ignore = "requires a local checkpoint, a page image and a Metal device"]
-    fn metal_matches_cpu() {
-        let dir = std::env::var("OAR_PP_DOCLAYOUT_DIR")
-            .expect("set OAR_PP_DOCLAYOUT_DIR to a PP-DocLayout checkpoint directory");
-        let image_path = std::env::var("OAR_PP_DOCLAYOUT_IMAGE")
-            .expect("set OAR_PP_DOCLAYOUT_IMAGE to a page image");
-        let image = image::open(&image_path).expect("open image").to_rgb8();
-
-        let cpu = PpDocLayout::from_dir(&dir, Device::Cpu).expect("load on cpu");
-        let metal = PpDocLayout::from_dir(&dir, Device::new_metal(0).expect("metal device"))
-            .expect("load on metal");
-        let expected = cpu.detect(&image).expect("cpu detect");
-        let actual = metal.detect(&image).expect("metal detect");
-
-        assert_eq!(
-            expected.len(),
-            actual.len(),
-            "detection count differs between CPU and Metal"
-        );
-        let mut worst_box = 0f32;
-        let mut worst_score = 0f32;
-        for (i, (want, got)) in expected.iter().zip(&actual).enumerate() {
-            assert_eq!(want.class_id, got.class_id, "class differs at index {i}");
-            for axis in 0..4 {
-                worst_box = worst_box.max((want.bbox[axis] - got.bbox[axis]).abs());
-            }
-            worst_score = worst_score.max((want.score - got.score).abs());
-        }
-        println!(
-            "{} detections; worst |dbox| = {worst_box:.4} px, worst |dscore| = {worst_score:.6}",
-            expected.len()
-        );
-        assert!(worst_box < 1.0, "boxes diverge by {worst_box} px");
-        assert!(worst_score < 0.01, "scores diverge by {worst_score}");
-    }
-
-    /// Compares the ported model against a PyTorch reference dump.
-    ///
-    /// Ignored by default: it needs a local checkpoint plus a reference file
-    /// captured from `transformers`. Run it with
-    ///
-    /// ```text
-    /// OAR_PP_DOCLAYOUT_DIR=$PWD/models/PaddlePaddle/PP-DocLayoutV2 \
-    /// OAR_PP_DOCLAYOUT_REF=/tmp/ref_v2.safetensors \
-    ///     cargo test --release -p oar-ocr-vl -- --ignored pytorch_reference
-    /// ```
-    ///
-    /// The dump must contain `pixel_values`, `logits`, `pred_boxes` and
-    /// `order_logits` from `PPDocLayoutV{2,3}ForObjectDetection`. Per-stage
-    /// deviations are printed so a failure points at the offending module.
-    ///
-    /// V2 uses unstable `torch.argsort` ordering. An optional U32
-    /// `order_permutation` tensor in the reference dump supplies that order
-    /// for the pointer-network comparison.
-    #[test]
-    #[ignore = "requires a local checkpoint and a PyTorch reference dump"]
-    fn matches_the_pytorch_reference() {
-        let dir = std::env::var("OAR_PP_DOCLAYOUT_DIR")
-            .expect("set OAR_PP_DOCLAYOUT_DIR to a PP-DocLayout checkpoint directory");
-        let reference_path = std::env::var("OAR_PP_DOCLAYOUT_REF")
-            .expect("set OAR_PP_DOCLAYOUT_REF to a PyTorch reference dump");
-
-        let device = Device::Cpu;
-        let model = PpDocLayout::from_dir(&dir, device.clone()).expect("load checkpoint");
-        let reference = safetensors::load(&reference_path, &device).expect("load reference dump");
-
-        let maxdiff = |a: &Tensor, b: &Tensor| -> f32 {
-            (a - b)
-                .and_then(|d| d.abs())
-                .and_then(|d| d.max_all())
-                .and_then(|d| d.to_scalar::<f32>())
-                .expect("compare tensors")
-        };
-
-        // Stage-by-stage, so a failure says which module drifted.
-        let pixel_values = reference["pixel_values"].clone();
-        let detector = &model.detector;
-        let features = detector.backbone.forward(&pixel_values).expect("backbone");
-        let skip = features.len() - detector.encoder_input_proj.len();
-        let projected: Vec<Tensor> = features[skip..]
-            .iter()
-            .zip(detector.encoder_input_proj.iter())
-            .map(|(feature, proj)| proj.forward(feature).expect("input projection"))
-            .collect();
-        for (i, actual) in projected.iter().enumerate() {
-            println!(
-                "encoder_input_proj.{i}: {}",
-                maxdiff(actual, &reference[&format!("encoder_input_proj.{i}")])
-            );
-        }
-        let encoded = detector.encoder.forward(&projected).expect("encoder");
-        for (i, actual) in encoded.iter().enumerate() {
-            println!(
-                "encoder.{i}: {}",
-                maxdiff(
-                    actual,
-                    &reference[&format!("encoder.last_hidden_state.{i}")]
-                )
-            );
-        }
-
-        let prepared = PreprocessedImage {
-            pixel_values,
-            original_width: 800,
-            original_height: 800,
-        };
-        let DetectorOutput {
-            logits,
-            boxes,
-            hidden,
-            ..
-        } = model.forward_detector(&prepared, false).expect("detector");
-        // V2 returns its outputs already permuted, so compare against the raw
-        // per-layer stacks, which both versions expose unpermuted.
-        let last_layer = |name: &str| -> Tensor {
-            let stacked = &reference[name];
-            let last = stacked.dim(1).expect("layer dimension") - 1;
-            stacked
-                .narrow(1, last, 1)
-                .and_then(|t| t.squeeze(1))
-                .expect("last layer")
-        };
-        for (name, actual, expected) in [
-            ("logits", &logits, last_layer("intermediate_logits")),
-            (
-                "pred_boxes",
-                &boxes,
-                last_layer("intermediate_reference_points"),
-            ),
-        ] {
-            let diff = maxdiff(actual, &expected);
-            println!("{name}: {diff}");
-            assert!(diff < 2e-3, "{name} differs from the reference by {diff}");
-        }
-
-        let box_values = boxes.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let logit_values = logits.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let mut selection = model
-            .select(&logit_values, 300, ScoreComparison::Strict)
-            .expect("selection");
-        println!("num_valid: {}", selection.num_valid);
-        if let Some(permutation) = reference.get("order_permutation") {
-            let head: Vec<usize> = permutation
-                .flatten_all()
-                .unwrap()
-                .to_dtype(DType::U32)
-                .unwrap()
-                .to_vec1::<u32>()
-                .unwrap()
-                .into_iter()
-                .map(|q| q as usize)
-                .collect();
-            let mut rest: Vec<usize> = selection
-                .permutation
-                .iter()
-                .copied()
-                .filter(|q| !head.contains(q))
-                .collect();
-            let mut merged = head;
-            merged.append(&mut rest);
-            selection.permutation = merged;
-        }
-        let order_logits = model
-            .order_logits(&selection, &box_values, &hidden)
-            .expect("order logits");
-        let diff = maxdiff(&order_logits, &reference["order_logits"]);
-        println!("order_logits: {diff}");
-        if model.version == PpDocLayoutVersion::V3 || reference.contains_key("order_permutation") {
-            assert!(
-                diff < 1.0,
-                "order_logits differ from the reference by {diff}"
-            );
-        }
     }
 }

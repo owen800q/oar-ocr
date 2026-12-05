@@ -106,7 +106,7 @@ jobs:
 
           # macOS Apple Silicon
           - target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-15
             artifact_name: oar-ocr-server-macos-arm64
             cross: false
             pdfium_name: pdfium-mac-arm64

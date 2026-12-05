@@ -33,7 +33,7 @@ jobs:
 
           # macOS Apple Silicon
           - target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-15
             pdfium_name: pdfium-mac-arm64
             lib_name: libpdfium.dylib
 

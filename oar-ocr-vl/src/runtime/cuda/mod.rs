@@ -2,6 +2,7 @@ use candle_core::backend::BackendStorage;
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, InplaceOp2, Layout, Result, Shape};
 
 pub(crate) mod dynamic_kv;
+pub(crate) mod moe;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
 pub(crate) const CUDA_KERNEL_MODULE: &str = "oar_vl_kernels";
@@ -55,6 +56,13 @@ impl CustomOp1 for ArgmaxFirstF32 {
             candle_core::bail!("stable argmax does not support an empty vocabulary")
         }
         let device = storage.device().clone();
+        if rows == 0 {
+            let output = unsafe { device.alloc::<u32>(0) }?;
+            return Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(output, device),
+                Shape::from_dims(&[0]),
+            ));
+        }
         let logits = storage.as_cuda_slice::<f32>()?;
         let logits = logits.slice(layout.start_offset()..);
         let output = unsafe { device.alloc::<u32>(rows) }?;
@@ -104,6 +112,13 @@ impl CustomOp1 for ArgmaxFirstBf16 {
             candle_core::bail!("stable BF16 argmax does not support an empty vocabulary")
         }
         let device = storage.device().clone();
+        if rows == 0 {
+            let output = unsafe { device.alloc::<u32>(0) }?;
+            return Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(output, device),
+                Shape::from_dims(&[0]),
+            ));
+        }
         let logits = storage.as_cuda_slice::<half::bf16>()?;
         let logits = logits.slice(layout.start_offset()..);
         let partial_count = rows * PARTITIONS_PER_ROW;
@@ -140,7 +155,7 @@ impl CustomOp1 for ArgmaxFirstBf16 {
         builder.arg(&partial_values);
         builder.arg(&partial_indices);
         builder.arg(&output);
-        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32);
+        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32, 0u32);
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
@@ -235,7 +250,7 @@ impl InplaceOp2 for MaskTokenIds {
         }
         let (rows, vocab_size) = logits_layout.shape().dims2()?;
         let token_count = token_ids_layout.shape().dims1()?;
-        if token_count == 0 {
+        if rows == 0 || token_count == 0 {
             return Ok(());
         }
 

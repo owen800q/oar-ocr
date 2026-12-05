@@ -35,9 +35,9 @@
 //!
 //! ```bash
 //! cargo run --example ocr -- \
-//!   --det-model pp-ocrv4_mobile_det.onnx \
-//!   --rec-model pp-ocrv4_mobile_rec.onnx \
-//!   --dict-path ppocr_keys_v1.txt \
+//!   --det-model pp-ocrv6_tiny_det.onnx \
+//!   --rec-model pp-ocrv6_tiny_rec.onnx \
+//!   --dict-path ppocrv6_tiny_dict.txt \
 //!   document1.jpg document2.jpg
 //! ```
 
@@ -45,8 +45,8 @@ mod utils;
 
 use clap::Parser;
 use oar_ocr::core::OrtGlobalThreadPoolOptions;
-use oar_ocr::domain::tasks::{TextDetectionConfig, TextRecognitionConfig};
 use oar_ocr::oarocr::OAROCRBuilder;
+use oar_ocr::predictors::{TextDetectionConfig, TextRecognitionConfig};
 use oar_ocr::processors::LimitType;
 use oar_ocr::utils::load_image;
 use std::path::PathBuf;

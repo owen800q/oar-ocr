@@ -4,8 +4,6 @@
 //! such as point representations, bounding boxes, and algorithms for calculating areas,
 //! perimeters, convex hulls, and minimum area rectangles.
 
-use imageproc::contours::Contour;
-use imageproc::point::Point as ImageProcPoint;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -34,31 +32,6 @@ impl Point {
     #[inline]
     pub fn new(x: f32, y: f32) -> Self {
         Self { x, y }
-    }
-
-    /// Creates a point from an imageproc point with integer coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `p` - An imageproc point with integer coordinates.
-    ///
-    /// # Returns
-    ///
-    /// A new `Point` instance with floating-point coordinates.
-    pub fn from_imageproc_point(p: ImageProcPoint<i32>) -> Self {
-        Self {
-            x: p.x as f32,
-            y: p.y as f32,
-        }
-    }
-
-    /// Converts this point to an imageproc point with integer coordinates.
-    ///
-    /// # Returns
-    ///
-    /// An imageproc point with coordinates rounded down to integers.
-    pub fn to_imageproc_point(&self) -> ImageProcPoint<i32> {
-        ImageProcPoint::new(self.x as i32, self.y as i32)
     }
 }
 
@@ -115,22 +88,14 @@ impl BoundingBox {
         )
     }
 
-    /// Creates a bounding box from a contour.
-    ///
-    /// # Arguments
-    ///
-    /// * `contour` - A reference to a contour from imageproc.
-    ///
-    /// # Returns
-    ///
-    /// A new `BoundingBox` instance with points converted from the contour.
-    pub fn from_contour(contour: &Contour<u32>) -> Self {
-        let points = contour
-            .points
-            .iter()
-            .map(|p| Point::new(p.x as f32, p.y as f32))
-            .collect();
-        Self { points }
+    /// Creates a polygonal box from the boundary pixels of a contour.
+    pub fn from_contour_points(points: &[[u32; 2]]) -> Self {
+        Self::new(
+            points
+                .iter()
+                .map(|&[x, y]| Point::new(x as f32, y as f32))
+                .collect(),
+        )
     }
 
     /// Calculates the area of the bounding box using the shoelace formula.
@@ -208,7 +173,7 @@ impl BoundingBox {
         m
     }
 
-    /// Computes the convex hull of the bounding box using Graham's scan algorithm.
+    /// Computes the convex hull of the bounding box using Andrew's monotone chain algorithm.
     ///
     /// # Returns
     ///
@@ -219,7 +184,7 @@ impl BoundingBox {
         Self::convex_hull_from_points(&self.points)
     }
 
-    /// Computes the convex hull of a slice of points using Graham's scan.
+    /// Computes the convex hull of a slice of points using Andrew's monotone chain.
     ///
     /// Equivalent to `convex_hull` but does not require a `BoundingBox`
     /// wrapper — useful in hot paths that have a `&[Point]` directly.
@@ -230,46 +195,38 @@ impl BoundingBox {
 
         let mut points = src.to_vec();
 
-        // Find the point with the lowest y-coordinate (and leftmost if tied)
-        let mut start_idx = 0;
-        for i in 1..points.len() {
-            if points[i].y < points[start_idx].y
-                || (points[i].y == points[start_idx].y && points[i].x < points[start_idx].x)
-            {
-                start_idx = i;
-            }
+        points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+        points.dedup();
+        if points.len() <= 2 {
+            return BoundingBox::new(points);
         }
-        points.swap(0, start_idx);
-        let start_point = points[0];
 
-        // Sort points by polar angle with respect to the start point.
-        // Ties (collinear points, equal angle) are broken by squared distance.
-        points[1..].sort_by(|a, b| {
-            let angle_a = (a.y - start_point.y).atan2(a.x - start_point.x);
-            let angle_b = (b.y - start_point.y).atan2(b.x - start_point.x);
-
-            match angle_a.total_cmp(&angle_b) {
-                std::cmp::Ordering::Equal => {
-                    let dist_a = (a.x - start_point.x).powi(2) + (a.y - start_point.y).powi(2);
-                    let dist_b = (b.x - start_point.x).powi(2) + (b.y - start_point.y).powi(2);
-                    dist_a.total_cmp(&dist_b)
-                }
-                ord => ord,
-            }
-        });
-
-        // Build the convex hull using a stack
-        let mut hull = Vec::with_capacity(points.len());
-        for point in points {
-            // Remove points that make clockwise turns
-            while hull.len() > 1
-                && Self::cross_product(&hull[hull.len() - 2], &hull[hull.len() - 1], &point) <= 0.0
+        let mut hull = Vec::with_capacity(points.len() + 1);
+        fn append(hull: &mut Vec<Point>, p: Point, base: usize) {
+            while hull.len() >= base + 2
+                && BoundingBox::cross_product(&hull[hull.len() - 2], &hull[hull.len() - 1], &p)
+                    <= 0.
             {
                 hull.pop();
             }
-            hull.push(point);
+            hull.push(p);
         }
-
+        for &p in &points {
+            append(&mut hull, p, 0);
+        }
+        let base = hull.len() - 1;
+        for &p in points[..points.len() - 1].iter().rev() {
+            append(&mut hull, p, base);
+        }
+        hull.pop(); // repeated leftmost vertex
+        // Preserve the original first-edge tie break for equal-area rectangles.
+        let first = hull
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)))
+            .unwrap()
+            .0;
+        hull.rotate_left(first);
         BoundingBox::new(hull)
     }
 
@@ -353,12 +310,14 @@ impl BoundingBox {
         }
 
         // Find the minimum area rectangle using rotating calipers: for each
-        // hull edge, project all points onto the edge and its perpendicular,
+        // hull edge, track its supporting points along the edge and its perpendicular,
         // and track the orientation that yields the smallest bounding area.
         let mut min_area = f32::MAX;
         let mut min_rect = zero;
 
         let n = hull_points.len();
+        let mut supports = [0; 4];
+        let mut initialized = false;
         for i in 0..n {
             let j = (i + 1) % n;
 
@@ -386,29 +345,35 @@ impl BoundingBox {
             let hix = hull_points[i].x;
             let hiy = hull_points[i].y;
 
-            let mut min_n = f32::MAX;
-            let mut max_n = f32::MIN;
-            let mut min_p = f32::MAX;
-            let mut max_p = f32::MIN;
-
-            for point in hull_points {
-                let dx = point.x - hix;
-                let dy = point.y - hiy;
-                let proj_n = nx * dx + ny * dy;
-                let proj_p = px * dx + py * dy;
-                if proj_n < min_n {
-                    min_n = proj_n;
+            // The four supporting vertices advance around the CCW hull as the
+            // edge rotates. Find them once, then walk only the newly exposed arcs.
+            let directions = [(-nx, -ny), (nx, ny), (-px, -py), (px, py)];
+            let mut extrema = [0.; 4];
+            for ((index, (x, y)), out) in supports.iter_mut().zip(directions).zip(&mut extrema) {
+                let project = |j: usize| {
+                    let p = hull_points[j];
+                    x * (p.x - hix) + y * (p.y - hiy)
+                };
+                if !initialized {
+                    for j in 1..n {
+                        if project(j) > project(*index) {
+                            *index = j;
+                        }
+                    }
+                } else {
+                    for _ in 1..n {
+                        let next = (*index + 1) % n;
+                        if project(next) < project(*index) {
+                            break;
+                        }
+                        *index = next;
+                    }
                 }
-                if proj_n > max_n {
-                    max_n = proj_n;
-                }
-                if proj_p < min_p {
-                    min_p = proj_p;
-                }
-                if proj_p > max_p {
-                    max_p = proj_p;
-                }
+                *out = project(*index);
             }
+            initialized = true;
+            let [neg_min_n, max_n, neg_min_p, max_p] = extrema;
+            let (min_n, min_p) = (-neg_min_n, -neg_min_p);
 
             // Calculate the width, height, and area of the rectangle
             let width = max_n - min_n;
@@ -795,32 +760,6 @@ impl BoundingBox {
             && sy_min + tolerance >= cy_min
             && sx_max - tolerance <= cx_max
             && sy_max - tolerance <= cy_max
-    }
-
-    /// Checks if this bounding box overlaps with another bounding box.
-    ///
-    /// Two boxes are considered overlapping if their intersection has both width and height
-    /// greater than the specified threshold.
-    ///
-    /// This follows standard approach for checking box overlap.
-    ///
-    /// # Arguments
-    ///
-    /// * `other` - The other bounding box to check overlap with.
-    /// * `threshold` - Minimum intersection dimension (default: 3.0 pixels).
-    ///
-    /// # Returns
-    ///
-    /// `true` if the boxes overlap significantly, `false` otherwise.
-    #[inline]
-    pub fn overlaps_with(&self, other: &BoundingBox, threshold: f32) -> bool {
-        let (x1_min, y1_min, x1_max, y1_max) = self.aabb();
-        let (x2_min, y2_min, x2_max, y2_max) = other.aabb();
-
-        let inter_width = x1_max.min(x2_max) - x1_min.max(x2_min);
-        let inter_height = y1_max.min(y2_max) - y1_min.max(y2_min);
-
-        inter_width > threshold && inter_height > threshold
     }
 
     /// Rotates this bounding box to compensate for document orientation correction.
@@ -1241,29 +1180,6 @@ mod tests {
         let cell_outside = BoundingBox::from_coords(250.0, 250.0, 300.0, 300.0);
         assert!(!cell_outside.is_fully_inside(&table_region, 0.0));
         assert_eq!(cell_outside.iou(&table_region), 0.0);
-    }
-
-    #[test]
-    fn test_bounding_box_overlaps_with() {
-        // Two boxes with significant overlap
-        let box1 = BoundingBox::from_coords(0.0, 0.0, 100.0, 100.0);
-        let box2 = BoundingBox::from_coords(50.0, 50.0, 150.0, 150.0);
-
-        // Overlap width and height are both 50, which is > 3
-        assert!(box1.overlaps_with(&box2, 3.0));
-        assert!(box2.overlaps_with(&box1, 3.0));
-
-        // Boxes with minimal overlap (< 3 pixels)
-        let box3 = BoundingBox::from_coords(99.0, 99.0, 150.0, 150.0);
-        assert!(!box1.overlaps_with(&box3, 3.0));
-
-        // Non-overlapping boxes
-        let box4 = BoundingBox::from_coords(200.0, 200.0, 300.0, 300.0);
-        assert!(!box1.overlaps_with(&box4, 3.0));
-
-        // Adjacent boxes (touching but not overlapping)
-        let box5 = BoundingBox::from_coords(100.0, 0.0, 200.0, 100.0);
-        assert!(!box1.overlaps_with(&box5, 3.0));
     }
 
     #[test]

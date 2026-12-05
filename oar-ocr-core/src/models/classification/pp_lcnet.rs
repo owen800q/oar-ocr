@@ -6,7 +6,6 @@
 
 use crate::core::OCRError;
 use crate::core::inference::{OrtInfer, TensorInput};
-use crate::domain::adapters::preprocessing::rgb_to_dynamic;
 use crate::processors::{NormalizeImage, TensorLayout};
 use crate::utils::topk::Topk;
 use image::{RgbImage, imageops::FilterType};
@@ -148,10 +147,13 @@ impl PPLCNetModel {
             // models like `PP-LCNet_x1_0_doc_ori` / `PP-LCNet_x1_0_table_cls`.
             images
                 .iter()
-                .filter_map(|&img| {
+                .enumerate()
+                .map(|(idx, &img)| {
                     let (w, h) = (img.width(), img.height());
                     if w == 0 || h == 0 {
-                        return None;
+                        return Err(OCRError::InvalidInput {
+                            message: format!("PPLCNet image {idx} has zero dimension ({w}x{h})"),
+                        });
                     }
 
                     let short = w.min(h) as f32;
@@ -166,32 +168,37 @@ impl PPLCNetModel {
                     let y1 = (new_h.saturating_sub(crop_h)) / 2;
                     let cropped =
                         image::imageops::crop_imm(&resized, x1, y1, crop_w, crop_h).to_image();
-                    Some(cropped)
+                    Ok(cropped)
                 })
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             // Direct resize to input shape (height,width) without crop.
             // This matches `ResizeImage(size=[w,h])` used by
             // `PP-LCNet_x1_0_textline_ori` (80x160).
             images
                 .iter()
-                .filter_map(|&img| {
+                .enumerate()
+                .map(|(idx, &img)| {
                     let (w, h) = (img.width(), img.height());
                     if w == 0 || h == 0 {
-                        return None;
+                        return Err(OCRError::InvalidInput {
+                            message: format!("PPLCNet image {idx} has zero dimension ({w}x{h})"),
+                        });
                     }
-                    Some(image::imageops::resize(
+                    Ok(image::imageops::resize(
                         img,
                         crop_w,
                         crop_h,
                         self.resize_filter,
                     ))
                 })
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?
         };
 
-        // Convert to dynamic images and normalize using common helper
-        let dynamic_images = rgb_to_dynamic(resized_rgb);
+        let dynamic_images: Vec<image::DynamicImage> = resized_rgb
+            .into_iter()
+            .map(image::DynamicImage::ImageRgb8)
+            .collect();
         self.normalizer.normalize_batch_to(dynamic_images)
     }
 
@@ -258,14 +265,7 @@ impl PPLCNetModel {
         let predictions_vec: Vec<Vec<f32>> =
             predictions.outer_iter().map(|row| row.to_vec()).collect();
 
-        let topk_result = self
-            .topk_processor
-            .process(&predictions_vec, config.topk)
-            .unwrap_or_else(|_| crate::utils::topk::TopkResult {
-                indexes: vec![],
-                scores: vec![],
-                class_names: None,
-            });
+        let topk_result = self.topk_processor.process(&predictions_vec, config.topk)?;
 
         let class_ids = topk_result.indexes;
         let scores = topk_result.scores;

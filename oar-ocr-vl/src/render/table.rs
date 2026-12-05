@@ -9,8 +9,8 @@ pub(crate) use otsl::{
     convert_otsl_to_html_with_options,
 };
 
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 pub(crate) const TABLE_FIGURE_LABEL: &str = "__table_figure";
 
@@ -19,10 +19,12 @@ pub(crate) fn table_figure_image(index: usize) -> String {
 }
 
 // Shared regex patterns
-pub static TABLE_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"</?(table|tr|th|td|thead|tbody|tfoot)[^>]*>").expect("static regex"));
-static OTSL_TOKEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(<fcel>|<lcel>|<ucel>|<xcel>|<ecel>|<nl>)").expect("static regex"));
+pub static TABLE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"</?(table|tr|th|td|thead|tbody|tfoot)[^>]*>").expect("static regex")
+});
+static OTSL_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(<fcel>|<lcel>|<ucel>|<xcel>|<ecel>|<nl>)").expect("static regex")
+});
 
 const OTSL_NL: &str = "<nl>";
 const OTSL_FCEL: &str = "<fcel>";
@@ -39,10 +41,10 @@ pub(crate) enum TableWrapper {
 }
 
 pub(crate) fn table_span(input: &str, wrapper: TableWrapper) -> Option<&str> {
-    static FRAGMENT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)<table\b[^>]*>.*?</table\s*>").unwrap());
-    static DOCUMENT: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)\A<table\b[^>]*>.*?</table\s*>\z").unwrap());
+    static FRAGMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<table\b[^>]*>.*?</table\s*>").unwrap());
+    static DOCUMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)\A<table\b[^>]*>.*?</table\s*>\z").unwrap());
     match wrapper {
         TableWrapper::Literal => {
             let start = input.find("<table>")?;
@@ -182,22 +184,22 @@ pub fn convert_html_to_otsl(input: &str) -> Option<String> {
     Some(out)
 }
 
-static TR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").expect("static regex: <tr>...</tr>"));
-static TR_OPEN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)<tr[\s>]").expect("static regex: <tr opening"));
-static CELL_RE: Lazy<Regex> = Lazy::new(|| {
+static TR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").expect("static regex: <tr>...</tr>"));
+static TR_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<tr[\s>]").expect("static regex: <tr opening"));
+static CELL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<t[dh]([^>]*)>(.*?)</t[dh]>").expect("static regex: <td|th>...</td|th>")
 });
-static STRIP_TAG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"<[^>]*>").expect("static regex: html tag stripper"));
+static STRIP_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<[^>]*>").expect("static regex: html tag stripper"));
 // `colspan` / `rowspan` attribute scanners. The leading `(?:^|\s)` anchors
 // the match so substrings like `data-colspan=` or `class="mycolspan"` don't
 // trip the parser (mis-extracting a span from an unrelated attribute).
-static COLSPAN_RE: Lazy<Regex> = Lazy::new(|| {
+static COLSPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:^|\s)colspan\s*=\s*"?(\d+)"?"#).expect("static regex: colspan attr")
 });
-static ROWSPAN_RE: Lazy<Regex> = Lazy::new(|| {
+static ROWSPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:^|\s)rowspan\s*=\s*"?(\d+)"?"#).expect("static regex: rowspan attr")
 });
 
@@ -291,97 +293,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_simple_otsl_conversion() {
-        let input = "a\tb\tc\nd\te\tf";
-        let html = simple_otsl_conversion(input);
-        assert!(html.contains("<table>"));
-        assert!(html.contains("<td>a</td>"));
-    }
+    fn html_to_otsl_conversion_and_span_extraction() {
+        let simple = simple_otsl_conversion("a\tb\tc\nd\te\tf");
+        assert!(simple.contains("<table>") && simple.contains("<td>a</td>"));
 
-    #[test]
-    fn convert_html_to_otsl_simple_grid() {
-        // 2x2 plain table, no merges.
-        let html = "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>a<fcel>b<nl><fcel>c<fcel>d<nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_empty_cells_become_ecel() {
-        let html = "<table><tr><td>a</td><td></td></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>a<ecel><nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_colspan_emits_lcel() {
-        // Row 1 converts <td colspan="2">A</td> to <fcel>A<lcel>.
-        let html = "<table><tr><td colspan=\"2\">A</td></tr><tr><td>x</td><td>y</td></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>A<lcel><nl><fcel>x<fcel>y<nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_rowspan_emits_ucel() {
-        // Column 0 spans both rows; column 1 is two separate cells.
-        let html = "<table><tr><td rowspan=\"2\">A</td><td>b</td></tr><tr><td>c</td></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>A<fcel>b<nl><ucel><fcel>c<nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_xcel_for_combined_span() {
-        // 2x2 cell merged together; the bottom-right corner must be <xcel>.
-        let html = "<table><tr><td colspan=\"2\" rowspan=\"2\">A</td></tr><tr></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>A<lcel><nl><ucel><xcel><nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_handles_tdcolspan_typo() {
-        // PaddleOCR-VL post-process repairs `<tdcolspan=` — accept the typo on input too.
-        let html = "<table><tr><tdcolspan=\"2\">A</td></tr><tr><td>x</td><td>y</td></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>A<lcel><nl><fcel>x<fcel>y<nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_decodes_html_entities() {
-        // The forward converter html_escapes content; the inverse must
-        // round-trip the most common entities.
-        let html = "<table><tr><td>a &amp; b</td><td>x &lt; y</td></tr></table>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>a & b<fcel>x < y<nl>");
-    }
-
-    #[test]
-    fn convert_html_to_otsl_returns_none_for_non_table_input() {
-        assert!(convert_html_to_otsl("plain text").is_none());
-        assert!(convert_html_to_otsl("<p>not a table</p>").is_none());
-        assert!(convert_html_to_otsl("").is_none());
-    }
-
-    #[test]
-    fn convert_html_to_otsl_accepts_uppercase_tags() {
-        // The cell regexes are case-insensitive; the precheck must be too,
-        // otherwise mixed-case HTML drops on the floor.
-        let html = "<TABLE><TR><TD>a</TD><TD>b</TD></TR></TABLE>";
-        let otsl = convert_html_to_otsl(html).expect("conversion");
-        assert_eq!(otsl, "<fcel>a<fcel>b<nl>");
-    }
-
-    #[test]
-    fn extract_span_ignores_substring_attribute_matches() {
-        // `data-colspan=` / `xrowspan=` are unrelated attributes that happen
-        // to end with our needle. The scanner must not pick numbers out of
-        // them — a plain `<td>` should still yield colspan=1, rowspan=1.
-        assert_eq!(extract_span(r#" data-colspan="7""#, "colspan"), 1);
-        assert_eq!(extract_span(r#" xrowspan="9""#, "rowspan"), 1);
-        assert_eq!(extract_span(r#" class="mycolspan""#, "colspan"), 1);
-        // Genuine match still works, including unquoted and mixed-case forms.
-        assert_eq!(extract_span(r#" colspan="3""#, "colspan"), 3);
-        assert_eq!(extract_span(" COLSPAN=4", "colspan"), 4);
-        assert_eq!(extract_span(r#" class="data" rowspan="2""#, "rowspan"), 2);
+        for (html, expected) in [
+            (
+                "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>",
+                "<fcel>a<fcel>b<nl><fcel>c<fcel>d<nl>",
+            ),
+            (
+                "<table><tr><td>a</td><td></td></tr></table>",
+                "<fcel>a<ecel><nl>",
+            ),
+            (
+                "<table><tr><td colspan=\"2\">A</td></tr><tr><td>x</td><td>y</td></tr></table>",
+                "<fcel>A<lcel><nl><fcel>x<fcel>y<nl>",
+            ),
+            (
+                "<table><tr><td rowspan=\"2\">A</td><td>b</td></tr><tr><td>c</td></tr></table>",
+                "<fcel>A<fcel>b<nl><ucel><fcel>c<nl>",
+            ),
+            (
+                "<table><tr><td colspan=\"2\" rowspan=\"2\">A</td></tr><tr></tr></table>",
+                "<fcel>A<lcel><nl><ucel><xcel><nl>",
+            ),
+            (
+                "<table><tr><tdcolspan=\"2\">A</td></tr><tr><td>x</td><td>y</td></tr></table>",
+                "<fcel>A<lcel><nl><fcel>x<fcel>y<nl>",
+            ),
+            (
+                "<table><tr><td>a &amp; b</td><td>x &lt; y</td></tr></table>",
+                "<fcel>a & b<fcel>x < y<nl>",
+            ),
+            (
+                "<TABLE><TR><TD>a</TD><TD>b</TD></TR></TABLE>",
+                "<fcel>a<fcel>b<nl>",
+            ),
+        ] {
+            assert_eq!(
+                convert_html_to_otsl(html).as_deref(),
+                Some(expected),
+                "{html}"
+            );
+        }
+        for bad in ["plain text", "<p>not a table</p>", ""] {
+            assert!(convert_html_to_otsl(bad).is_none());
+        }
+        for (attrs, key, expected) in [
+            (r#" data-colspan="7""#, "colspan", 1),
+            (r#" xrowspan="9""#, "rowspan", 1),
+            (r#" class="mycolspan""#, "colspan", 1),
+            (r#" colspan="3""#, "colspan", 3),
+            (" COLSPAN=4", "colspan", 4),
+            (r#" class="data" rowspan="2""#, "rowspan", 2),
+        ] {
+            assert_eq!(extract_span(attrs, key), expected);
+        }
     }
 
     #[test]
