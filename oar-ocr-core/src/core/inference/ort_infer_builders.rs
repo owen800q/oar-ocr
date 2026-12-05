@@ -19,11 +19,11 @@ impl OrtInfer {
         let model_name = "unknown_model".to_string();
 
         Ok(OrtInfer {
-            sessions: vec![Mutex::new(session)],
-            next_idx: std::sync::atomic::AtomicUsize::new(0),
+            session: Mutex::new(session),
             input_name: input_name.unwrap_or("x").to_string(),
             model_path: source.display_path(),
             model_name,
+            shrink_device: None,
             run_options: None,
             #[cfg(feature = "cuda")]
             cuda_device: None,
@@ -79,11 +79,13 @@ impl OrtInfer {
             .filter(|&id| Self::session_has_cuda_allocator(&session, id));
 
         Ok(OrtInfer {
-            sessions: vec![Mutex::new(session)],
-            next_idx: std::sync::atomic::AtomicUsize::new(0),
+            session: Mutex::new(session),
             input_name: input_name.unwrap_or("x").to_string(),
             model_path: source.display_path(),
             model_name,
+            shrink_device: run_options
+                .as_ref()
+                .and_then(|_| Self::arena_shrinkage_device(common)),
             run_options,
             #[cfg(feature = "cuda")]
             cuda_device,
@@ -172,7 +174,8 @@ impl OrtInfer {
         let wants_cuda = common
             .ort_session
             .as_ref()
-            .and_then(|c| c.execution_providers.as_ref())
+            .map(|c| c.clone().resolve_auto())
+            .and_then(|c| c.execution_providers)
             .is_some_and(|eps| {
                 eps.iter().any(|ep| {
                     matches!(

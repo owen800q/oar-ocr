@@ -27,8 +27,14 @@ extern "C" __global__ void append_kv_f16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
   const uint32_t start = end - query_len;
-  cache[(head * cache_len + start + token) * head_dim + lane] = source[index];
+  if (start >= cache_len || token >= cache_len - start) {
+    return;
+  }
+  cache[(size_t(head) * cache_len + start + token) * head_dim + lane] = source[index];
 }
 
 extern "C" __global__ void append_kv_bf16(
@@ -51,8 +57,14 @@ extern "C" __global__ void append_kv_bf16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
   const uint32_t start = end - query_len;
-  cache[(head * cache_len + start + token) * head_dim + lane] = source[index];
+  if (start >= cache_len || token >= cache_len - start) {
+    return;
+  }
+  cache[(size_t(head) * cache_len + start + token) * head_dim + lane] = source[index];
 }
 
 // Write head-major [head, query, lane] data into the token-major physical
@@ -78,10 +90,13 @@ extern "C" __global__ void append_paged_kv_bf16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t end = cumulative_lengths[1];
+  if (end < query_len) {
+    return;
+  }
   const uint32_t start = end - query_len;
   const uint32_t destination_token = start + token;
-  if (destination_token < cache_len) {
-    cache[(destination_token * num_heads + head) * head_dim + lane] = source[index];
+  if (start < cache_len && token < cache_len - start) {
+    cache[(size_t(destination_token) * num_heads + head) * head_dim + lane] = source[index];
   }
 }
 
@@ -247,6 +262,26 @@ extern "C" __global__ void argmax_first_bf16_stage1(
   }
 }
 
+// Candle fast_argmax scans strided columns per lane, then halves its
+// reduction width with a strict comparison. Equal values are ordered by
+// bit-reversed lane id, then by column within the lane (up to 1024 lanes).
+__device__ uint32_t candle_argmax_rank(uint32_t col) {
+  return __brev(col & 1023u) | (col >> 10);
+}
+
+// A NaN in a Candle lane's first column survives every strict comparison
+// on the left of its reduction subtree. Later NaNs in that lane are ignored.
+// Each partition scans with a stride divisible by 1024, so all of a thread's
+// candidates have the same lane and the same ancestors.
+__device__ bool candle_lane_visible(const __nv_bfloat16* row, uint32_t col) {
+  uint32_t lane = col & 1023u;
+  while (!isnan(__bfloat162float(row[lane]))) {
+    if (lane == 0) return true;
+    lane ^= 1u << (31 - __clz(lane));
+  }
+  return false;
+}
+
 // Fuse BF16-to-F32 conversion, set-based repetition penalty, and stable
 // argmax for autoregressive sampling.
 extern "C" __global__ void repetition_argmax_bf16_stage1(
@@ -257,7 +292,8 @@ extern "C" __global__ void repetition_argmax_bf16_stage1(
     uint32_t rows,
     uint32_t vocab_size,
     uint32_t partitions_per_row,
-    float penalty) {
+    float penalty,
+    uint32_t candle_ties) {
   const uint32_t row = blockIdx.x / partitions_per_row;
   const uint32_t partition = blockIdx.x - row * partitions_per_row;
   const uint32_t lane = threadIdx.x;
@@ -275,12 +311,18 @@ extern "C" __global__ void repetition_argmax_bf16_stage1(
       value = value > 0.0f ? __fdiv_rn(value, penalty)
                            : __fmul_rn(value, penalty);
     }
-    if (value > best_value || (value == best_value && col < best_index)) {
+    const uint32_t rank = candle_ties ? candle_argmax_rank(col) : col;
+    if (value > best_value || (value == best_value && rank < best_index)) {
       best_value = value;
-      best_index = col;
+      best_index = rank;
     }
   }
 
+  if (candle_ties && best_index != UINT32_MAX &&
+      !candle_lane_visible(logits + row * vocab_size, global_lane)) {
+    best_value = -CUDART_INF_F;
+    best_index = UINT32_MAX;
+  }
   __shared__ float values[256];
   __shared__ uint32_t indices[256];
   values[lane] = best_value;
@@ -303,8 +345,7 @@ extern "C" __global__ void repetition_argmax_bf16_stage1(
   }
 }
 
-// DFlash row r sees the common generated history plus proposals [0, r);
-// equal maxima keep the lowest vocabulary id.
+// Verification row r sees the common history plus proposals [0, r).
 extern "C" __global__ void dflash_repetition_argmax_bf16_stage1(
     const __nv_bfloat16* logits,
     const uint8_t* history,
@@ -315,7 +356,8 @@ extern "C" __global__ void dflash_repetition_argmax_bf16_stage1(
     uint32_t rows,
     uint32_t vocab_size,
     uint32_t partitions_per_row,
-    float penalty) {
+    float penalty,
+    uint32_t candle_ties) {
   const uint32_t row = blockIdx.x / partitions_per_row;
   const uint32_t partition = blockIdx.x - row * partitions_per_row;
   const uint32_t lane = threadIdx.x;
@@ -344,12 +386,18 @@ extern "C" __global__ void dflash_repetition_argmax_bf16_stage1(
       value = value > 0.0f ? __fdiv_rn(value, penalty)
                            : __fmul_rn(value, penalty);
     }
-    if (value > best_value || (value == best_value && col < best_index)) {
+    const uint32_t rank = candle_ties ? candle_argmax_rank(col) : col;
+    if (value > best_value || (value == best_value && rank < best_index)) {
       best_value = value;
-      best_index = col;
+      best_index = rank;
     }
   }
 
+  if (candle_ties && best_index != UINT32_MAX &&
+      !candle_lane_visible(logits + row * vocab_size, global_lane)) {
+    best_value = -CUDART_INF_F;
+    best_index = UINT32_MAX;
+  }
   __shared__ float values[256];
   __shared__ uint32_t indices[256];
   values[lane] = best_value;
@@ -377,7 +425,8 @@ extern "C" __global__ void dflash_repetition_argmax_stage2(
     const uint32_t* partial_indices,
     uint32_t* output,
     uint32_t partitions_per_row,
-    uint32_t rows) {
+    uint32_t rows,
+    uint32_t candle_ties) {
   const uint32_t row = blockIdx.x;
   const uint32_t lane = threadIdx.x;
   if (row >= rows) {
@@ -414,7 +463,8 @@ extern "C" __global__ void dflash_repetition_argmax_stage2(
     }
   }
   if (lane == 0) {
-    output[row] = indices[0] == UINT32_MAX ? 0 : indices[0];
+    const uint32_t rank = indices[0] == UINT32_MAX ? 0 : indices[0];
+    output[row] = candle_ties ? ((rank << 10) | (__brev(rank) & 1023u)) : rank;
   }
 }
 
@@ -697,31 +747,70 @@ extern "C" __global__ void add_rmsnorm_bf16(
     __nv_bfloat16* output,
     uint32_t ncols,
     float eps) {
-  const uint32_t row = blockIdx.x;
-  const uint32_t col = threadIdx.x;
-  const uint32_t row_offset = row * ncols;
-  const uint32_t element_count = gridDim.x * ncols;
-
-  const __nv_bfloat16 residual = __float2bfloat16_rn(__fadd_rn(
-      __bfloat162float(input[row_offset + col]),
-      __bfloat162float(delta[row_offset + col])));
-  output[row_offset + col] = residual;
-  const float value = __bfloat162float(residual);
-  float sum = value * value;
-  sum = warp_sum(sum);
-
-  __shared__ float warp_sums[32];
-  const uint32_t warp = col / 32;
-  const uint32_t lane = col % 32;
-  if (lane == 0) {
-    warp_sums[warp] = sum;
+  const size_t base = size_t(blockIdx.x) * ncols;
+  const size_t count = size_t(gridDim.x) * ncols;
+  float sum = 0.f;
+  for (unsigned col = threadIdx.x; col < ncols; col += blockDim.x) {
+    const auto residual = input[base + col] + delta[base + col];
+    output[base + col] = residual;
+    const float x = float(residual);
+    sum = fmaf(x, x, sum);
   }
-  __syncthreads();
-  sum = warp_sums[lane];
   sum = warp_sum(sum);
-  const float scale = rsqrtf(sum / static_cast<float>(ncols) + eps);
-  output[element_count + row_offset + col] = __float2bfloat16_rn(
-      scale * value * __bfloat162float(weight[col]));
+  if (blockDim.x > 32) {
+    __shared__ float warp_sums[32];
+    const unsigned warps = blockDim.x / 32;
+    if ((threadIdx.x % 32) == 0) warp_sums[threadIdx.x / 32] = sum;
+    __syncthreads();
+    const unsigned lane = threadIdx.x % 32;
+    sum = warp_sum(lane < warps ? warp_sums[lane] : 0.f);
+  }
+  const float scale = rsqrtf(sum / float(ncols) + eps);
+  for (unsigned col = threadIdx.x; col < ncols; col += blockDim.x)
+    output[count + base + col] = __float2bfloat16_rn(scale * float(output[base + col]) * float(weight[col]));
+}
+
+// Qwen3.5 adds one to the checkpoint weight in F32. Casting that sum
+// to BF16 before the multiplication loses small offsets around one.
+// Reproduce Candle's sqr / sum / mean / sqrt / div / mul rounding points.
+template<typename T, bool Add>
+__device__ void additive_rms_body(const T* input, const T* delta, const float* scale,
+                                  T* output, unsigned cols, float eps) {
+  const size_t base = size_t(blockIdx.x) * cols;
+  const unsigned lane = threadIdx.x;
+  __shared__ float partial[1024];
+  float sum = 0.f;
+  for (unsigned col = lane; col < cols; col += blockDim.x) {
+    T x = input[base + col];
+    if (Add) {
+      x = x + delta[base + col];
+      output[base + col] = x;
+    }
+    sum = __fadd_rn(sum, __fmul_rn(float(x), float(x)));
+  }
+  partial[lane] = sum;
+  __syncthreads();
+  for (unsigned stride = blockDim.x / 2; stride; stride /= 2) {
+    if (lane < stride) partial[lane] += partial[lane + stride];
+    __syncthreads();
+  }
+  const float rms = sqrtf(__fadd_rn(__fmul_rn(partial[0], 1.f / float(cols)), eps));
+  const size_t norm_base = base + (Add ? size_t(gridDim.x) * cols : 0);
+  for (unsigned col = lane; col < cols; col += blockDim.x) {
+    const float x = float(Add ? output[base + col] : input[base + col]);
+    output[norm_base + col] = T((x / rms) * scale[col]);
+  }
+}
+
+#define ADDITIVE_NORM(name, T) \
+extern "C" __global__ void additive_rms_##name(const T* x, const float* w, T* out, unsigned cols, float eps) { additive_rms_body<T,false>(x,nullptr,w,out,cols,eps); }
+ADDITIVE_NORM(bf16, __nv_bfloat16)
+ADDITIVE_NORM(f16, half)
+ADDITIVE_NORM(f32, float)
+#undef ADDITIVE_NORM
+
+extern "C" __global__ void add_additive_rms_bf16(const __nv_bfloat16* x, const __nv_bfloat16* delta, const float* w, __nv_bfloat16* out, unsigned cols, float eps) {
+  additive_rms_body<__nv_bfloat16,true>(x,delta,w,out,cols,eps);
 }
 
 template <typename T>
@@ -923,7 +1012,8 @@ extern "C" __global__ void append_kv_batch_bf16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t start = row_starts[flat_head / num_heads];
-  cache[(flat_head * cache_len + start + token) * head_dim + lane] =
+  if (start >= cache_len || token >= cache_len - start) return;
+  cache[(size_t(flat_head) * cache_len + start + token) * head_dim + lane] =
       source[index];
 }
 
@@ -948,6 +1038,109 @@ extern "C" __global__ void append_kv_batch_f16(
   const uint32_t token = within_head / head_dim;
   const uint32_t lane = within_head - token * head_dim;
   const uint32_t start = row_starts[flat_head / num_heads];
-  cache[(flat_head * cache_len + start + token) * head_dim + lane] =
+  if (start >= cache_len || token >= cache_len - start) return;
+  cache[(size_t(flat_head) * cache_len + start + token) * head_dim + lane] =
       source[index];
 }
+
+// Each warp streams a disjoint subsequence. Lanes own columns of the value
+// accumulator, so neither the scores nor the expanded GQA heads go to memory.
+template<typename T, int D>
+__device__ __forceinline__ void flash_decode_split(
+    const T* q, const T* keys, const T* values, const uint32_t* lengths,
+    float* partials, unsigned heads, unsigned kv_heads, unsigned capacity, float scale,
+    float (&local)[4][258]) {
+  const unsigned row = blockIdx.x, batch = row / heads;
+  const unsigned kv_head = (row % heads) / (heads / kv_heads);
+  const unsigned length = min(lengths[batch], capacity);
+  const unsigned span = (length + gridDim.y - 1) / gridDim.y;
+  const unsigned begin = blockIdx.y * span, end = min(begin + span, length);
+  const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const size_t base = (size_t(batch) * kv_heads + kv_head) * capacity * D;
+  float query[D / 32], acc[D / 32] = {};
+#pragma unroll
+  for (int i = 0; i < D / 32; ++i)
+    query[i] = float(q[size_t(row) * D + i * 32 + lane]);
+  float m = -CUDART_INF_F, l = 0.f;
+  for (unsigned token = begin + warp; token < end; token += 4) {
+    const size_t offset = base + size_t(token) * D + lane;
+    float dot = 0.f;
+#pragma unroll
+    for (int i = 0; i < D / 32; ++i)
+      dot = fmaf(query[i], float(keys[offset + i * 32]), dot);
+    const float score = warp_sum(dot) * scale;
+    const float next = fmaxf(m, score);
+    const float old = expf(m - next), weight = expf(score - next);
+    l = fmaf(old, l, weight);
+#pragma unroll
+    for (int i = 0; i < D / 32; ++i)
+      acc[i] = fmaf(weight, float(values[offset + i * 32]), old * acc[i]);
+    m = next;
+  }
+#pragma unroll
+  for (int i = 0; i < D / 32; ++i)
+    local[warp][i * 32 + lane] = acc[i];
+  if (lane == 0) { local[warp][D] = m; local[warp][D + 1] = l; }
+  __syncthreads();
+  float max_score = -CUDART_INF_F;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) max_score = fmaxf(max_score, local[w][D]);
+  float* out = partials + (size_t(row) * gridDim.y + blockIdx.y) * (D + 2);
+  for (unsigned col = threadIdx.x; col < D; col += blockDim.x) {
+    float sum = 0.f, mass = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const float factor = local[w][D + 1] == 0.f ? 0.f : expf(local[w][D] - max_score);
+      sum = fmaf(factor, local[w][col], sum);
+      mass = fmaf(factor, local[w][D + 1], mass);
+    }
+    out[2 + col] = sum;
+    if (col == 0) { out[0] = max_score; out[1] = mass; }
+  }
+}
+
+template<typename T>
+__device__ __forceinline__ void flash_decode_combine(
+    const float* partials, T* out, unsigned splits) {
+  const unsigned d = blockDim.x;
+  const float* p = partials + size_t(blockIdx.x) * splits * (d + 2);
+  // At most 32 splits. Compute their common weights once, including the
+  // all-empty row, before the columns combine the value accumulators.
+  __shared__ float weights[32];
+  __shared__ float total_mass;
+  if (threadIdx.x < 32) {
+    const unsigned lane = threadIdx.x;
+    const float* part = p + min(lane, splits - 1) * (d + 2);
+    const float mass = lane < splits ? part[1] : 0.f;
+    float maximum = mass > 0.f ? part[0] : -CUDART_INF_F;
+#pragma unroll
+    for (unsigned stride = 16; stride; stride /= 2)
+      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, stride));
+    const float factor = mass > 0.f ? expf(part[0] - maximum) : 0.f;
+    weights[lane] = factor;
+    const float sum = warp_sum(factor * mass);
+    if (lane == 0) total_mass = sum;
+  }
+  __syncthreads();
+  float acc = 0.f;
+  for (unsigned s = 0; s < splits; ++s, p += d + 2)
+    acc = fmaf(weights[s], p[2 + threadIdx.x], acc);
+  out[size_t(blockIdx.x) * d + threadIdx.x] = T(total_mass == 0.f ? 0.f : acc / total_mass);
+}
+
+#define FLASH_DECODE_KERNELS(name, T)                                          \
+extern "C" __global__ void flash_decode_gqa_split_##name(                     \
+    const T* q, const T* k, const T* v, const uint32_t* lens, float* parts,   \
+    unsigned heads, unsigned kv_heads, unsigned capacity, unsigned d, float scale) { \
+  __shared__ float local[4][258];                                              \
+  if (d == 64) flash_decode_split<T,64>(q,k,v,lens,parts,heads,kv_heads,capacity,scale,local); \
+  else if (d == 128) flash_decode_split<T,128>(q,k,v,lens,parts,heads,kv_heads,capacity,scale,local); \
+  else flash_decode_split<T,256>(q,k,v,lens,parts,heads,kv_heads,capacity,scale,local); \
+}                                                                              \
+extern "C" __global__ void flash_decode_gqa_combine_##name(                   \
+    const float* parts, T* out, unsigned splits) {                             \
+  flash_decode_combine(parts, out, splits);                                    \
+}
+FLASH_DECODE_KERNELS(bf16, __nv_bfloat16)
+FLASH_DECODE_KERNELS(f16, half)
+#undef FLASH_DECODE_KERNELS

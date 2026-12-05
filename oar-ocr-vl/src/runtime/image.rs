@@ -18,6 +18,13 @@ pub fn image_to_chw(
     const G: usize = 1;
     const B: usize = 2;
 
+    assert!(
+        mean.len() >= RGB_CHANNELS && std.len() >= RGB_CHANNELS,
+        "image_to_chw requires at least 3 mean and std values, got mean={} std={}",
+        mean.len(),
+        std.len()
+    );
+
     let width = image.width() as usize;
     let height = image.height() as usize;
     let num_pixels = width * height;
@@ -156,6 +163,13 @@ pub(crate) fn image_to_merge_grouped_patches(
     merge_size: usize,
     temporal_patch: usize,
 ) -> Vec<f32> {
+    assert!(
+        mean.len() >= 3 && std.len() >= 3,
+        "image_to_merge_grouped_patches requires at least 3 mean and std values, got mean={} std={}",
+        mean.len(),
+        std.len()
+    );
+
     let width = image.width() as usize;
     let height = image.height() as usize;
     let grid_h = height / patch_size;
@@ -466,11 +480,18 @@ pub(crate) fn cv2_cubic_resize_to_chw_f32(
     let (red, rest) = data.split_at_mut(w * h);
     let (green, blue) = rest.split_at_mut(w * h);
     if image.dimensions() == (width, height) && w > 0 && h > 0 {
-        for (i, pixel) in image.as_raw().as_chunks::<3>().0.iter().enumerate() {
-            red[i] = lut[pixel[0] as usize];
-            green[i] = lut[pixel[1] as usize];
-            blue[i] = lut[pixel[2] as usize];
-        }
+        const CHUNK: usize = 8192;
+        red.par_chunks_mut(CHUNK)
+            .zip(green.par_chunks_mut(CHUNK))
+            .zip(blue.par_chunks_mut(CHUNK))
+            .zip(image.as_raw().par_chunks(3 * CHUNK))
+            .for_each(|(((r, g), b), pixels)| {
+                for (i, pixel) in pixels.as_chunks::<3>().0.iter().enumerate() {
+                    r[i] = lut[pixel[0] as usize];
+                    g[i] = lut[pixel[1] as usize];
+                    b[i] = lut[pixel[2] as usize];
+                }
+            });
         return Ok(data);
     }
     let pass = Cv2CubicPass::new(image, width, height)?;
@@ -716,6 +737,11 @@ fn pil_resize(
         });
     }
     let (in_w, in_h) = image.dimensions();
+    if in_w == 0 || in_h == 0 {
+        return Err(Error::InvalidInput {
+            message: format!("pil_resize: invalid source {in_w}x{in_h}"),
+        });
+    }
     if width == in_w && height == in_h {
         return Ok(image.clone());
     }
@@ -837,6 +863,11 @@ pub fn smart_resize(
     min_pixels: u32,
     max_pixels: u32,
 ) -> Result<(u32, u32), Error> {
+    if height == 0 || width == 0 {
+        return Err(Error::InvalidInput {
+            message: format!("smart_resize: dimensions must be > 0, got {height}x{width}"),
+        });
+    }
     if factor == 0 {
         return Err(Error::InvalidInput {
             message: "smart_resize: factor must be > 0".to_string(),
@@ -915,6 +946,13 @@ pub fn clamp_to_max_image_size(
     factor: u32,
     max_image_size: usize,
 ) -> Result<(u32, u32), Error> {
+    if height == 0 || width == 0 {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "clamp_to_max_image_size: dimensions must be > 0, got {height}x{width}"
+            ),
+        });
+    }
     if factor == 0 {
         return Err(Error::InvalidInput {
             message: "clamp_to_max_image_size: factor must be > 0".to_string(),
@@ -1324,89 +1362,32 @@ mod tests {
     }
 
     #[test]
-    fn test_patchify_merge_grouped_ordering() {
-        // channel=2, height=width=4, patch_size=2, merge_size=2 => one 2x2
-        // merge block of 2x2-pixel patches, temporal=1, grid_t=1.
-        let channel = 2usize;
-        let (height, width) = (4usize, 4usize);
-        let (patch_size, merge_size, temporal) = (2usize, 2usize, 1usize);
-        let (grid_t, grid_h, grid_w) = (1usize, 2usize, 2usize);
-
-        // frame[c*16 + y*4 + x] = c*100 + y*10 + x
-        let mut frame = vec![0.0f32; channel * height * width];
-        for c in 0..channel {
-            for y in 0..height {
-                for x in 0..width {
-                    frame[c * height * width + y * width + x] = (c * 100 + y * 10 + x) as f32;
+    fn patchify_smart_resize_and_clamp() -> Result<(), Error> {
+        let mut frame = vec![0.0f32; 32];
+        for c in 0..2 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    frame[c * 16 + y * 4 + x] = (c * 100 + y * 10 + x) as f32;
                 }
             }
         }
-        let frames: Vec<&[f32]> = vec![frame.as_slice()];
-
-        let flat = patchify_merge_grouped(
-            &frames, channel, height, width, grid_t, grid_h, grid_w, patch_size, merge_size,
-            temporal,
+        assert_eq!(
+            patchify_merge_grouped(&[&frame], 2, 4, 4, 1, 2, 2, 2, 2, 1),
+            vec![
+                0., 1., 10., 11., 100., 101., 110., 111., 2., 3., 12., 13., 102., 103., 112., 113.,
+                20., 21., 30., 31., 120., 121., 130., 131., 22., 23., 32., 33., 122., 123., 132.,
+                133.,
+            ]
         );
-
-        // Expected order: (hm, wm) over the merge block, then channel, then the
-        // 2x2 pixels of each patch laid out row-major.
-        let expected: Vec<f32> = vec![
-            0., 1., 10., 11., 100., 101., 110., 111., // hm0,wm0: c0 then c1
-            2., 3., 12., 13., 102., 103., 112., 113., // hm0,wm1
-            20., 21., 30., 31., 120., 121., 130., 131., // hm1,wm0
-            22., 23., 32., 33., 122., 123., 132., 133., // hm1,wm1
-        ];
-        assert_eq!(flat, expected);
-        // num_patches * patch_dim = (1*2*2) * (2*1*2*2) = 4 * 8 = 32
-        assert_eq!(flat.len(), 32);
-    }
-
-    #[test]
-    fn test_patchify_merge_grouped_merge1_is_raster() {
-        // merge_size=1 => patches are emitted in raster (gh, gw) order, each
-        // patch being a contiguous channel-major block.
-        let channel = 1usize;
-        let (height, width) = (2usize, 4usize);
-        let (patch_size, merge_size, temporal) = (2usize, 1usize, 1usize);
-        let (grid_t, grid_h, grid_w) = (1usize, 1usize, 2usize);
-
-        let mut frame = vec![0.0f32; channel * height * width];
-        for y in 0..height {
-            for x in 0..width {
-                frame[y * width + x] = (y * width + x) as f32;
-            }
-        }
-        let frames: Vec<&[f32]> = vec![frame.as_slice()];
-
-        let flat = patchify_merge_grouped(
-            &frames, channel, height, width, grid_t, grid_h, grid_w, patch_size, merge_size,
-            temporal,
+        let raster: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        assert_eq!(
+            patchify_merge_grouped(&[&raster], 1, 2, 4, 1, 1, 2, 2, 1, 1),
+            vec![0., 1., 4., 5., 2., 3., 6., 7.]
         );
-
-        // Patch (0,0): x in {0,1}; patch (0,1): x in {2,3}
-        let expected: Vec<f32> = vec![
-            0., 1., 4., 5., // first patch
-            2., 3., 6., 7., // second patch
-        ];
-        assert_eq!(flat, expected);
-    }
-
-    #[test]
-    fn test_smart_resize_matches_the_python_reference() -> Result<(), Error> {
-        // 70 / 28 = 2.5 rounds to 2 like Python's `round`.
         assert_eq!(smart_resize(70, 210, 28, 3_136, 12_845_056)?, (56, 224));
         assert_eq!(smart_resize(350, 630, 28, 3_136, 12_845_056)?, (336, 616));
-        Ok(())
-    }
-
-    #[test]
-    fn test_clamp_to_max_image_size_keeps_factor_divisible() -> Result<(), Error> {
-        let factor = 32;
-        let (h, w) = clamp_to_max_image_size(3008, 512, factor, 2048)?;
-        assert!(h <= 2048);
-        assert!(w <= 2048);
-        assert_eq!(h % factor, 0);
-        assert_eq!(w % factor, 0);
+        let (h, w) = clamp_to_max_image_size(3008, 512, 32, 2048)?;
+        assert!(h <= 2048 && w <= 2048 && h % 32 == 0 && w % 32 == 0);
         Ok(())
     }
 }

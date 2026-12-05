@@ -8,7 +8,7 @@
 //! - table recognition (OTSL, converted to HTML in document parsing)
 //!
 //! The checkpoint ships an optional PTPv2 parallel draft under `ptp2/`; [`VenusOcr::from_dir_with_ptp2`] loads it
-//! for lossless speculative decoding. Full pages are parsed by pairing the model with PP-DocLayoutV3 in a
+//! for lossless speculative decoding. Full pages are parsed by pairing the model with PP-DocLayout in a
 //! [`LayoutPageParser`](crate::LayoutPageParser), following the VenusOCR SDK: chart and seal regions are kept
 //! as images.
 
@@ -21,9 +21,7 @@ mod ptp2;
 pub use model::VenusOcr;
 
 use crate::error::Error;
-use crate::runtime::errors::candle_to_ocr_inference;
-use crate::runtime::sampling::argmax_token;
-use candle_core::{DType, Tensor};
+use candle_core::Tensor;
 
 pub(crate) const MODEL_NAME: &str = "VenusOCR";
 
@@ -62,21 +60,5 @@ impl VenusOcrTask {
 
 /// Greedy token of each row of `(rows, vocab)` logits, the first maximum like `torch.argmax`.
 pub(crate) fn greedy_rows(logits: &Tensor) -> Result<Vec<u32>, Error> {
-    let error = |e| candle_to_ocr_inference(MODEL_NAME, "greedy token", e);
-    #[cfg(feature = "cuda")]
-    if logits.device().is_cuda() && matches!(logits.dtype(), DType::F32 | DType::BF16) {
-        use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
-        let logits = logits.contiguous().map_err(error)?;
-        let tokens = if logits.dtype() == DType::BF16 {
-            logits.apply_op1_no_bwd(&ArgmaxFirstBf16)
-        } else {
-            logits.apply_op1_no_bwd(&ArgmaxFirstF32)
-        };
-        return tokens.and_then(|t| t.to_vec1::<u32>()).map_err(error);
-    }
-    let rows = logits
-        .to_dtype(DType::F32)
-        .and_then(|l| l.to_vec2::<f32>())
-        .map_err(error)?;
-    Ok(rows.iter().map(|row| argmax_token(row)).collect())
+    crate::runtime::sampling::select_greedy_rows(logits, MODEL_NAME)
 }

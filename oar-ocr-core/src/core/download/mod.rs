@@ -1,7 +1,7 @@
 //! Auto-download of OCR model files from ModelScope (feature `auto-download`).
 //!
 //! When this feature is enabled, callers can pass *just a filename* (such as
-//! `"pp-ocrv5_mobile_det.onnx"`) anywhere the OCR builders accept a model
+//! `"pp-ocrv6_tiny_det.onnx"`) anywhere the OCR builders accept a model
 //! path. If the file is not already on disk it is fetched from
 //! [`greatv/oar-ocr`](https://www.modelscope.cn/models/greatv/oar-ocr),
 //! its SHA-256 verified against [`registry::REGISTRY`], and cached under
@@ -88,7 +88,7 @@ pub fn cache_dir() -> PathBuf {
             return dir;
         }
     }
-    dirs::home_dir()
+    std::env::home_dir()
         .map(|h| h.join(DEFAULT_CACHE_SUBDIR))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_SUBDIR))
 }
@@ -373,10 +373,18 @@ fn download_attempt(
         if n == 0 {
             break;
         }
+        written = written.saturating_add(n as u64);
+        if written > entry.size {
+            return Err(OCRError::ConfigError {
+                message: format!(
+                    "downloaded `{}` exceeds expected {} bytes",
+                    entry.name, entry.size
+                ),
+            });
+        }
         sha2::Digest::update(&mut hasher, &buf[..n]);
         file.write_all(&buf[..n])
             .map_err(|e| io_with_context(e, format!("write `{}`", guard.path().display())))?;
-        written += n as u64;
     }
     file.sync_all()
         .map_err(|e| io_with_context(e, format!("sync `{}`", guard.path().display())))?;
@@ -401,16 +409,31 @@ fn download_attempt(
         });
     }
 
-    fs::rename(guard.path(), target).map_err(|e| {
-        io_with_context(
-            e,
-            format!(
-                "move `{}` -> `{}`",
-                guard.path().display(),
-                target.display()
-            ),
-        )
-    })?;
+    if let Err(err) = fs::rename(guard.path(), target) {
+        // On Windows, `fs::rename` fails when `target` already exists (for
+        // example, when replacing a corrupted cache entry). Remove and retry.
+        if target.exists() && fs::remove_file(target).is_ok() {
+            fs::rename(guard.path(), target).map_err(|e| {
+                io_with_context(
+                    e,
+                    format!(
+                        "move `{}` -> `{}`",
+                        guard.path().display(),
+                        target.display()
+                    ),
+                )
+            })?;
+        } else {
+            return Err(io_with_context(
+                err,
+                format!(
+                    "move `{}` -> `{}`",
+                    guard.path().display(),
+                    target.display()
+                ),
+            ));
+        }
+    }
     // The temp path no longer exists (renamed onto `target`); disarm so
     // Drop doesn't try to remove a now-missing file.
     guard.disarm();
