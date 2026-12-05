@@ -1,7 +1,6 @@
 use super::*;
 use crate::core::config::{
-    AUTO_DEVICE_CONFIG_ENTRY, COREML_CONFIG_ENTRY, OrtCoreMLConfig, OrtExecutionProvider,
-    OrtGraphOptimizationLevel as OG, OrtSessionConfig,
+    OrtCoreMLConfig, OrtExecutionProvider, OrtGraphOptimizationLevel as OG, OrtSessionConfig,
 };
 use ort::ep::ExecutionProviderDispatch;
 use ort::logging::LogLevel;
@@ -78,17 +77,11 @@ impl OrtInfer {
         }
         if let Some(entries) = &cfg.session_config_entries {
             for (key, value) in entries {
-                if key == COREML_CONFIG_ENTRY || key == AUTO_DEVICE_CONFIG_ENTRY {
-                    continue;
-                }
                 builder = builder.with_config_entry(key, value)?;
             }
         }
         if let Some(eps) = &cfg.execution_providers {
-            let coreml_config = cfg.coreml_config().map_err(|error| {
-                ort::Error::new(format!("invalid CoreML session configuration: {error}"))
-            })?;
-            let providers = Self::build_execution_providers(eps, coreml_config.as_ref())?;
+            let providers = Self::build_execution_providers(eps, cfg.coreml_config())?;
             if !providers.is_empty() {
                 builder = builder.with_execution_providers(providers)?;
             }
@@ -133,13 +126,10 @@ impl OrtInfer {
                         };
                         cuda_provider = cuda_provider.with_arena_extend_strategy(strategy);
                     }
-                    // cuDNN convolution algorithm search strategy.
-                    //
-                    // Keep Default, the fastest setting measured for variable OCR
-                    // shapes. cuDNN 8 uses a fixed algorithm; cuDNN 9 frontend maps
-                    // Default to FALLBACK, Heuristic to A, and Exhaustive to B.
-                    // Frontend B does not run the legacy exhaustive benchmark.
-                    // Callers can opt into heuristic/exhaustive explicitly.
+                    // Keep Default for variable-shape OCR sessions: cuDNN 9 Heuristic
+                    // re-runs plan selection on every distinct dynamic width. Fixed-shape
+                    // models (layout, table structure/cells/classification) opt into
+                    // Heuristic explicitly.
                     let search = match cudnn_conv_algo_search.as_deref() {
                         Some(s) if s.eq_ignore_ascii_case("heuristic") => {
                             ConvAlgorithmSearch::Heuristic

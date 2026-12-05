@@ -78,43 +78,54 @@ impl Qwen35VlConfig {
                 ),
             });
         }
-        self.text_config.validate_for(model)?;
-        self.vision_config.validate_for(model)?;
-        if !self.tie_word_embeddings() {
-            return Err(Error::Config {
-                message: format!("{model} requires tied token embeddings"),
-            });
-        }
-        for (name, token_id) in [
-            ("image_token_id", Some(self.image_token_id)),
-            ("video_token_id", Some(self.video_token_id)),
-            ("vision_start_token_id", Some(self.vision_start_token_id)),
-            ("vision_end_token_id", Some(self.vision_end_token_id)),
-            ("eos_token_id", self.eos_token_id),
-            ("pad_token_id", self.pad_token_id),
-        ] {
-            let Some(token_id) = token_id else {
-                continue;
-            };
-            if token_id as usize >= self.text_config.vocab_size {
-                return Err(Error::Config {
-                    message: format!(
-                        "{model} {name} {token_id} is outside vocab_size {}",
-                        self.text_config.vocab_size
-                    ),
-                });
-            }
-        }
-        if self.vision_config.out_hidden_size != self.text_config.hidden_size {
-            return Err(Error::Config {
-                message: format!(
-                    "{model} vision out_hidden_size ({}) must equal text hidden_size ({})",
-                    self.vision_config.out_hidden_size, self.text_config.hidden_size
-                ),
-            });
-        }
-        Ok(())
+        validate_towers(
+            model,
+            &self.text_config,
+            &self.vision_config,
+            self.tie_word_embeddings(),
+            [
+                ("image_token_id", Some(self.image_token_id)),
+                ("video_token_id", Some(self.video_token_id)),
+                ("vision_start_token_id", Some(self.vision_start_token_id)),
+                ("vision_end_token_id", Some(self.vision_end_token_id)),
+                ("eos_token_id", self.eos_token_id),
+                ("pad_token_id", self.pad_token_id),
+            ],
+        )
     }
+}
+
+pub(crate) fn validate_towers<const OVIS: bool>(
+    model: &str,
+    text: &Qwen35TextConfig,
+    vision: &VisionConfig<OVIS>,
+    tied: bool,
+    special_tokens: impl IntoIterator<Item = (&'static str, Option<u32>)>,
+) -> Result<(), Error> {
+    text.validate_for(model)?;
+    vision.validate_for(model)?;
+    if !tied {
+        return Err(Error::config(format!(
+            "{model} requires tied token embeddings"
+        )));
+    }
+    for (name, id) in special_tokens {
+        if let Some(id) = id
+            && id as usize >= text.vocab_size
+        {
+            return Err(Error::config(format!(
+                "{model} {name} {id} is outside vocab_size {}",
+                text.vocab_size
+            )));
+        }
+    }
+    if vision.out_hidden_size != text.hidden_size {
+        return Err(Error::config(format!(
+            "{model} vision out_hidden_size ({}) must equal text hidden_size ({})",
+            vision.out_hidden_size, text.hidden_size
+        )));
+    }
+    Ok(())
 }
 
 /// `processor_config.json` of a `Qwen3_5ForConditionalGeneration` checkpoint.
@@ -162,9 +173,9 @@ impl Qwen35VlProcessorConfig {
         self.validate_vision_compatibility_for(vision_cfg, GENERIC_NAME)
     }
 
-    pub(crate) fn validate_vision_compatibility_for(
+    pub(crate) fn validate_vision_compatibility_for<const OVIS: bool>(
         &self,
-        vision_cfg: &Qwen35VlVisionConfig,
+        vision_cfg: &VisionConfig<OVIS>,
         model: &str,
     ) -> Result<(), Error> {
         let image_processor = &self.image_processor;
@@ -211,7 +222,7 @@ impl Qwen35VlProcessorConfig {
 /// checkpoint tags the identical tower `qwen3_5`), so only the `model_type`
 /// check differs from the OvisOCR2 binding.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Qwen35VlVisionConfig {
+pub struct VisionConfig<const OVIS: bool> {
     pub model_type: String,
     pub depth: usize,
     pub hidden_size: usize,
@@ -230,9 +241,13 @@ pub struct Qwen35VlVisionConfig {
     pub deepstack_visual_indexes: Vec<usize>,
 }
 
-impl Qwen35VlVisionConfig {
+pub type Qwen35VlVisionConfig = VisionConfig<false>;
+
+impl<const OVIS: bool> VisionConfig<OVIS> {
+    const NAME: &str = if OVIS { "OvisOCR2" } else { GENERIC_NAME };
+
     pub fn head_dim(&self) -> Result<usize, Error> {
-        self.head_dim_for(GENERIC_NAME)
+        self.head_dim_for(Self::NAME)
     }
 
     fn head_dim_for(&self, model: &str) -> Result<usize, Error> {
@@ -248,7 +263,7 @@ impl Qwen35VlVisionConfig {
     }
 
     pub fn position_grid_size(&self) -> Result<usize, Error> {
-        self.position_grid_size_for(GENERIC_NAME)
+        self.position_grid_size_for(Self::NAME)
     }
 
     fn position_grid_size_for(&self, model: &str) -> Result<usize, Error> {
@@ -287,12 +302,18 @@ impl Qwen35VlVisionConfig {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_for(GENERIC_NAME)
+        self.validate_for(Self::NAME)
     }
 
     pub(crate) fn validate_for(&self, model: &str) -> Result<(), Error> {
+        if OVIS && self.model_type != "qwen3_5" {
+            return Err(Error::config(format!(
+                "{model} expected vision model_type 'qwen3_5', got '{}'",
+                self.model_type
+            )));
+        }
         // OCRia-1 tags the same tower `qwen3_5`.
-        if self.model_type != "qwen3_5_vision" && self.model_type != "qwen3_5" {
+        if self.model_type != "qwen3_5" && self.model_type != "qwen3_5_vision" {
             return Err(Error::Config {
                 message: format!(
                     "{model} expected vision model_type 'qwen3_5_vision' or 'qwen3_5', got '{}'",
@@ -432,97 +453,84 @@ mod tests {
     "#;
 
     #[test]
-    fn parses_local_checkpoint_shape() {
+    fn parses_config_processor_and_validates_rejections() {
         let cfg: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.text_config.layer_types.len(), 4);
-        assert_eq!(cfg.text_config.eos_token_id, 248_044);
-        assert_eq!(cfg.eos_token_id, Some(248_046));
-        assert_eq!(cfg.pad_token_id, Some(248_044));
-        assert!(cfg.bos_token_id.is_none());
-        assert_eq!(cfg.vision_config.position_grid_size().unwrap(), 48);
-        assert_eq!(cfg.vision_config.head_dim().unwrap(), 64);
-        assert!(cfg.tie_word_embeddings());
-        assert_eq!(cfg.text_config.hidden_act, Activation::Silu);
-        assert_eq!(cfg.vision_config.hidden_act, Activation::GeluPytorchTanh);
-    }
-
-    #[test]
-    fn parses_nested_processor_config() {
-        let cfg: Qwen35VlProcessorConfig = serde_json::from_str(PROCESSOR).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.image_processor.patch_size, 16);
-        assert_eq!(cfg.image_processor.merge_size, 2);
-        assert_eq!(cfg.image_processor.resample, Some(3));
-        // The advertised pixel-area bounds are used as-is.
-        assert_eq!(cfg.pixel_bounds().unwrap(), (65536, 16_777_216));
-    }
-
-    #[test]
-    fn rejects_wrong_model_type() {
-        let mut cfg: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.model_type = "qwen3_vl".to_string();
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("model_type")
+        assert_eq!(
+            (
+                cfg.text_config.layer_types.len(),
+                cfg.text_config.eos_token_id,
+                cfg.eos_token_id,
+                cfg.pad_token_id
+            ),
+            (4, 248_044, Some(248_046), Some(248_044))
         );
-    }
-
-    #[test]
-    fn rejects_wrong_architecture() {
-        let mut cfg: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.architectures = vec!["Qwen3VLForConditionalGeneration".to_string()];
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("Qwen3_5ForConditionalGeneration")
+        assert!(cfg.bos_token_id.is_none() && cfg.tie_word_embeddings());
+        assert_eq!(
+            (
+                cfg.vision_config.position_grid_size().unwrap(),
+                cfg.vision_config.head_dim().unwrap()
+            ),
+            (48, 64)
         );
-    }
-
-    #[test]
-    fn rejects_untied_checkpoint() {
-        let mut cfg: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.tie_word_embeddings = false;
-        cfg.text_config.tie_word_embeddings = false;
-        assert!(cfg.validate().unwrap_err().to_string().contains("tied"));
-    }
-
-    #[test]
-    fn rejects_out_of_vocab_top_level_tokens() {
-        let mut cfg: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
-        cfg.eos_token_id = Some(248_320);
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("eos_token_id")
+        assert_eq!(
+            (cfg.text_config.hidden_act, cfg.vision_config.hidden_act),
+            (Activation::Silu, Activation::GeluPytorchTanh)
         );
-    }
 
-    #[test]
-    fn rejects_processor_vision_mismatch() {
-        let processor: Qwen35VlProcessorConfig = serde_json::from_str(PROCESSOR).unwrap();
-        let mut vision: Qwen35VlVisionConfig = serde_json::from_str::<Qwen35VlConfig>(CONFIG)
-            .unwrap()
-            .vision_config;
-        vision.patch_size = 14;
-        let error = processor
-            .validate_vision_compatibility(&vision)
-            .unwrap_err();
-        assert!(error.to_string().contains("patch_size mismatch"));
-    }
-
-    #[test]
-    fn vision_config_maps_onto_the_shared_qwen3_vl_tower() {
-        let cfg: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
         let backbone = cfg.vision_config.to_qwen3_vl();
-        assert_eq!(backbone.model_type, "qwen3_vl");
-        assert_eq!(backbone.depth, cfg.vision_config.depth);
-        assert_eq!(backbone.hidden_size, cfg.vision_config.hidden_size);
+        assert_eq!(
+            (
+                backbone.model_type.as_str(),
+                backbone.depth,
+                backbone.hidden_size
+            ),
+            (
+                "qwen3_vl",
+                cfg.vision_config.depth,
+                cfg.vision_config.hidden_size
+            )
+        );
         assert!(backbone.deepstack_visual_indexes.is_empty());
         backbone.validate().unwrap();
+
+        let proc: Qwen35VlProcessorConfig = serde_json::from_str(PROCESSOR).unwrap();
+        proc.validate().unwrap();
+        assert_eq!(
+            (
+                proc.image_processor.patch_size,
+                proc.image_processor.merge_size,
+                proc.image_processor.resample,
+                proc.pixel_bounds().unwrap()
+            ),
+            (16, 2, Some(3), (65536, 16_777_216))
+        );
+
+        type Case = (&'static str, fn(&mut Qwen35VlConfig));
+        let cases: &[Case] = &[
+            ("model_type", |c| c.model_type = "qwen3_vl".into()),
+            ("Qwen3_5ForConditionalGeneration", |c| {
+                c.architectures = vec!["Qwen3VLForConditionalGeneration".into()]
+            }),
+            ("tied", |c| {
+                c.tie_word_embeddings = false;
+                c.text_config.tie_word_embeddings = false;
+            }),
+            ("eos_token_id", |c| c.eos_token_id = Some(248_320)),
+        ];
+        for &(expected, mutate) in cases {
+            let mut bad: Qwen35VlConfig = serde_json::from_str(CONFIG).unwrap();
+            mutate(&mut bad);
+            assert!(bad.validate().unwrap_err().to_string().contains(expected));
+        }
+
+        let mut bad_vision = cfg.vision_config;
+        bad_vision.patch_size = 14;
+        assert!(
+            proc.validate_vision_compatibility(&bad_vision)
+                .unwrap_err()
+                .to_string()
+                .contains("patch_size mismatch")
+        );
     }
 }

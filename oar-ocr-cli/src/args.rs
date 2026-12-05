@@ -32,7 +32,7 @@ pub(crate) struct Common {
         value_parser = device_list
     )]
     pub(crate) device: String,
-    /// Write one .md or .json per image or PDF page; use a fresh directory
+    /// Write one .md, .doclang or .json per image or PDF page; use a fresh directory
     #[arg(short, long, global = true, value_name = "DIR")]
     pub(crate) output: Option<PathBuf>,
     /// PDF pages to process, e.g. 1-3,5 (1-based; default: all)
@@ -76,6 +76,7 @@ pub(crate) enum OcrFormat {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum PageFormat {
+    Doclang,
     Markdown,
     Json,
 }
@@ -146,6 +147,7 @@ pub(crate) enum StructurePreset {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum IndraFormat {
+    Doclang,
     Markdown,
     Json,
     Text,
@@ -185,8 +187,8 @@ pub(crate) enum Source {
 
 #[derive(Args)]
 pub(crate) struct Parse {
-    /// Explicit Hugging Face model ID; see --list-models
-    #[arg(long, required_unless_present = "list_models", value_parser = model)]
+    /// Hugging Face model ID (default: PaddlePaddle/PaddleOCR-VL-1.8). See --list-models
+    #[arg(long, value_parser = model)]
     pub(crate) model: Option<AnyPageParserModel>,
     /// Load the model from a local checkpoint directory
     #[arg(long, value_name = "DIR")]
@@ -280,6 +282,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parsing_commands_accept_doclang() {
+        for command in ["structure", "indra"] {
+            assert!(
+                Cli::try_parse_from(["oar", command, "--format", "doclang", "page.png"]).is_ok()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "oar",
+                "parse",
+                "--model",
+                "ibm-granite/granite-docling-v2-2b",
+                "--format",
+                "doclang",
+                "page.png"
+            ])
+            .is_ok()
+        );
+    }
+    #[test]
     fn parses_formats_overrides_and_offline_model_listing() {
         let cli = Cli::try_parse_from([
             "oar",
@@ -329,6 +351,11 @@ mod tests {
             };
             assert_eq!(PpOcrV6Size::from(args.size), expected);
         }
+        let cli = Cli::try_parse_from(["oar", "parse", "page.png"]).unwrap();
+        let Command::Parse(args) = cli.command else {
+            panic!("expected parsing")
+        };
+        assert_eq!(args.model, None);
         let cli = Cli::try_parse_from(["oar", "parse", "--list-models"]).unwrap();
         let Command::Parse(args) = cli.command else {
             panic!("expected parsing")
@@ -345,7 +372,17 @@ mod tests {
         assert!(Cli::try_parse_from(["oar", "ocr", "page.png", "--format", "yaml"]).is_err());
         assert!(Cli::try_parse_from(["oar", "ocr", "page.png", "--size", "large"]).is_err());
         assert!(Cli::try_parse_from(["oar", "ocr", "page.png", "--det", "det.onnx"]).is_err());
-        assert!(Cli::try_parse_from(["oar", "parse", "page.png"]).is_err());
+        assert!(Cli::try_parse_from(["oar", "parse"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "oar",
+                "parse",
+                "--model",
+                "PaddlePaddle/PaddleOCR-VL-1.8",
+                "--list-models"
+            ])
+            .is_err()
+        );
         assert!(
             Cli::try_parse_from(["oar", "parse", "--model", "unknown/model", "page.png"]).is_err()
         );

@@ -7,6 +7,131 @@ use candle_core::{
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/oar_vl_kernels.ptx"));
 const PARTITIONS_PER_ROW: usize = 8;
 
+/// Device lengths are an additional, read-only graph input. Keeping the view
+/// also preserves the offset of a single-row cumulative-end tensor.
+pub(crate) struct FlashDecodeGqa<'a> {
+    pub lengths: &'a candle_core::Tensor,
+    pub scale: f32,
+}
+
+impl CustomOp3 for FlashDecodeGqa<'_> {
+    fn name(&self) -> &'static str {
+        "flash-decode-gqa"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("split-KV decode requires CUDA")
+    }
+
+    fn cuda_fwd(
+        &self,
+        q: &candle_core::CudaStorage,
+        ql: &Layout,
+        k: &candle_core::CudaStorage,
+        kl: &Layout,
+        v: &candle_core::CudaStorage,
+        vl: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::{
+            WrapErr,
+            cudarc::driver::{LaunchConfig, PushKernelArg},
+        };
+        let (batch, heads, seq, d) = ql.shape().dims4()?;
+        let (kb, kv_heads, capacity, kd) = kl.shape().dims4()?;
+        if batch == 0
+            || heads == 0
+            || kb != batch
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || seq != 1
+            || !matches!(d, 64 | 128 | 256)
+            || kd != d
+            || capacity == 0
+            || kl.shape() != vl.shape()
+            || self.lengths.dims() != [batch]
+            || ![ql, kl, vl, self.lengths.layout()]
+                .iter()
+                .all(|l| l.is_contiguous())
+            || !self
+                .lengths
+                .device()
+                .same_device(&candle_core::Device::Cuda(q.device().clone()))
+        {
+            candle_core::bail!(
+                "invalid split-KV inputs: {:?} {:?} {:?} {:?}",
+                ql.shape(),
+                kl.shape(),
+                vl.shape(),
+                self.lengths.shape()
+            )
+        }
+        let device = q.device().clone();
+        let (storage, layout) = self.lengths.storage_and_layout();
+        let candle_core::Storage::Cuda(storage) = &*storage else {
+            candle_core::bail!("expected CUDA lengths")
+        };
+        let lengths = storage
+            .as_cuda_slice::<u32>()?
+            .slice(layout.start_offset()..);
+        let rows = batch * heads;
+        let splits = 128usize.div_ceil(rows).min(32).min(capacity.div_ceil(64));
+        let mut parts = unsafe { device.alloc::<f32>(rows * splits * (d + 2)) }?;
+        let config = |blocks, y, threads| LaunchConfig {
+            grid_dim: (blocks, y, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        macro_rules! launch {
+            ($ty:ty, $suffix:literal) => {{
+                let q = q.as_cuda_slice::<$ty>()?.slice(ql.start_offset()..);
+                let k = k.as_cuda_slice::<$ty>()?.slice(kl.start_offset()..);
+                let v = v.as_cuda_slice::<$ty>()?.slice(vl.start_offset()..);
+                let split = device.get_or_load_custom_func(
+                    concat!("flash_decode_gqa_split_", $suffix),
+                    CUDA_KERNEL_MODULE,
+                    PTX,
+                )?;
+                let mut args = split.builder();
+                args.arg(&q).arg(&k).arg(&v).arg(&lengths).arg(&mut parts);
+                candle_core::builder_arg!(
+                    args,
+                    heads as u32,
+                    kv_heads as u32,
+                    capacity as u32,
+                    d as u32,
+                    self.scale
+                );
+                unsafe { args.launch(config(rows as u32, splits as u32, 128)) }.w()?;
+                let mut output = unsafe { device.alloc::<$ty>(rows * d) }?;
+                let combine = device.get_or_load_custom_func(
+                    concat!("flash_decode_gqa_combine_", $suffix),
+                    CUDA_KERNEL_MODULE,
+                    PTX,
+                )?;
+                let mut args = combine.builder();
+                args.arg(&parts).arg(&mut output);
+                candle_core::builder_arg!(args, splits as u32);
+                unsafe { args.launch(config(rows as u32, 1, d as u32)) }.w()?;
+                candle_core::CudaStorage::wrap_cuda_slice(output, device)
+            }};
+        }
+        let storage = match q.dtype() {
+            candle_core::DType::BF16 => launch!(half::bf16, "bf16"),
+            candle_core::DType::F16 => launch!(half::f16, "f16"),
+            _ => candle_core::bail!("split-KV decode requires BF16 or F16"),
+        };
+        Ok((storage, ql.shape().clone()))
+    }
+}
+
 pub(crate) struct DynamicKvAppend {
     pub query_len: usize,
     pub cache_len: usize,
@@ -47,9 +172,22 @@ impl InplaceOp3 for DynamicBatchKvAppend {
         use candle_core::cuda_backend::WrapErr;
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 
-        let (_, num_heads, cache_len, head_dim) = cache_layout.shape().dims4()?;
-        let (src_batch, _, query_len, _) = source_layout.shape().dims4()?;
-        if src_batch != self.batch || query_len != self.query_len || cache_len != self.cache_len {
+        if !cache_layout.is_contiguous()
+            || !source_layout.is_contiguous()
+            || !starts_layout.is_contiguous()
+        {
+            candle_core::bail!("batched dynamic KV append requires contiguous tensors")
+        }
+        let (cache_batch, num_heads, cache_len, head_dim) = cache_layout.shape().dims4()?;
+        let (src_batch, source_heads, query_len, source_head_dim) =
+            source_layout.shape().dims4()?;
+        if cache_batch != self.batch
+            || src_batch != self.batch
+            || source_heads != num_heads
+            || source_head_dim != head_dim
+            || query_len != self.query_len
+            || cache_len != self.cache_len
+        {
             candle_core::bail!(
                 "batched dynamic KV shape mismatch cache={:?} source={:?}",
                 cache_layout.shape(),
@@ -67,6 +205,9 @@ impl InplaceOp3 for DynamicBatchKvAppend {
         let starts = starts.as_cuda_slice::<u32>()?;
         let starts = starts.slice(starts_layout.start_offset()..);
         let count = self.batch * num_heads * query_len * head_dim;
+        if count == 0 {
+            return Ok(());
+        }
         macro_rules! launch {
             ($ty:ty, $function:literal) => {{
                 let cache = cache.as_cuda_slice_mut::<$ty>()?;
@@ -148,10 +289,12 @@ pub(crate) struct MarkRepetitionHistoryU8;
 
 pub(crate) struct DFlashRepetitionArgmaxBf16 {
     pub penalty: f32,
+    pub candle_ties: bool,
 }
 
 pub(crate) struct RepetitionArgmaxBf16 {
     pub penalty: f32,
+    pub candle_ties: bool,
 }
 
 impl InplaceOp2 for MarkRepetitionHistoryU8 {
@@ -241,11 +384,17 @@ impl CustomOp2 for RepetitionArgmaxBf16 {
             candle_core::bail!("fused repetition argmax requires contiguous tensors")
         }
         let (rows, vocab_size) = logits_layout.shape().dims2()?;
+        if rows == 0 || vocab_size == 0 {
+            candle_core::bail!(
+                "fused repetition argmax requires non-empty logits, got {:?}",
+                logits_layout.shape()
+            )
+        }
         if history_layout.shape().dims() != [rows, vocab_size]
             || logits.dtype() != candle_core::DType::BF16
             || history.dtype() != candle_core::DType::U8
             || !self.penalty.is_finite()
-            || self.penalty < 1.0
+            || self.penalty <= 0.0
         {
             candle_core::bail!(
                 "fused repetition argmax mismatch logits={:?}/{:?} history={:?}/{:?} penalty={}",
@@ -281,7 +430,8 @@ impl CustomOp2 for RepetitionArgmaxBf16 {
             rows as u32,
             vocab_size as u32,
             PARTITIONS_PER_ROW as u32,
-            self.penalty
+            self.penalty,
+            self.candle_ties as u32
         );
         unsafe {
             builder.launch(LaunchConfig {
@@ -300,7 +450,12 @@ impl CustomOp2 for RepetitionArgmaxBf16 {
         builder.arg(&partial_values);
         builder.arg(&partial_indices);
         builder.arg(&output);
-        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32);
+        candle_core::builder_arg!(
+            builder,
+            PARTITIONS_PER_ROW as u32,
+            rows as u32,
+            self.candle_ties as u32
+        );
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
@@ -360,7 +515,7 @@ impl CustomOp3 for DFlashRepetitionArgmaxBf16 {
             || history.dtype() != candle_core::DType::U8
             || proposals.dtype() != candle_core::DType::U32
             || !self.penalty.is_finite()
-            || self.penalty < 1.0
+            || self.penalty <= 0.0
         {
             candle_core::bail!(
                 "fused DFlash repetition argmax mismatch logits={:?}/{:?} history={:?}/{:?} proposals={:?}/{:?} penalty={}",
@@ -402,7 +557,8 @@ impl CustomOp3 for DFlashRepetitionArgmaxBf16 {
             rows as u32,
             vocab_size as u32,
             PARTITIONS_PER_ROW as u32,
-            self.penalty
+            self.penalty,
+            self.candle_ties as u32
         );
         unsafe {
             builder.launch(LaunchConfig {
@@ -421,7 +577,12 @@ impl CustomOp3 for DFlashRepetitionArgmaxBf16 {
         builder.arg(&partial_values);
         builder.arg(&partial_indices);
         builder.arg(&output);
-        candle_core::builder_arg!(builder, PARTITIONS_PER_ROW as u32, rows as u32);
+        candle_core::builder_arg!(
+            builder,
+            PARTITIONS_PER_ROW as u32,
+            rows as u32,
+            self.candle_ties as u32
+        );
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
@@ -471,7 +632,7 @@ impl InplaceOp2 for RepetitionPenaltyF32 {
             || logits.dtype() != candle_core::DType::F32
             || token_ids.dtype() != candle_core::DType::U32
             || !self.penalty.is_finite()
-            || self.penalty < 1.0
+            || self.penalty <= 0.0
         {
             candle_core::bail!(
                 "repetition penalty shape/dtype mismatch logits={:?}/{:?} ids={:?}/{:?} penalty={}",
@@ -482,7 +643,7 @@ impl InplaceOp2 for RepetitionPenaltyF32 {
                 self.penalty
             )
         }
-        if token_stride == 0 {
+        if rows == 0 || token_stride == 0 {
             return Ok(());
         }
 
@@ -585,6 +746,13 @@ impl CustomOp2 for FusedSiluMulBf16 {
         let gate = gate.slice(gate_layout.start_offset()..);
         let up = up.slice(up_layout.start_offset()..);
         let count = gate_layout.shape().elem_count();
+        if count == 0 {
+            let output = unsafe { device.alloc::<half::bf16>(0) }?;
+            return Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(output, device),
+                gate_layout.shape().clone(),
+            ));
+        }
         let output = unsafe { device.alloc::<half::bf16>(count) }?;
         let function = device.get_or_load_custom_func("silu_mul_bf16", CUDA_KERNEL_MODULE, PTX)?;
         let mut builder = function.builder();
@@ -806,6 +974,93 @@ impl CustomOp3 for FusedRmsNormRopeBf16 {
     }
 }
 
+pub(crate) struct AdditiveRms {
+    pub eps: f32,
+}
+
+impl CustomOp2 for AdditiveRms {
+    fn name(&self) -> &'static str {
+        "qwen35-additive-rms"
+    }
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("fused additive RMSNorm requires CUDA")
+    }
+    fn cuda_fwd(
+        &self,
+        x: &candle_core::CudaStorage,
+        xl: &Layout,
+        w: &candle_core::CudaStorage,
+        wl: &Layout,
+    ) -> Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::WrapErr;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        let cols = wl.shape().dims1()?;
+        if cols == 0
+            || xl.dims().last() != Some(&cols)
+            || !xl.is_contiguous()
+            || !wl.is_contiguous()
+        {
+            candle_core::bail!("invalid additive RMSNorm layout")
+        }
+        let count = xl.shape().elem_count();
+        let dev = x.device().clone();
+        if count == 0 {
+            let out = match x.dtype() {
+                candle_core::DType::BF16 => candle_core::CudaStorage::wrap_cuda_slice(
+                    unsafe { dev.alloc::<half::bf16>(0) }?,
+                    dev,
+                ),
+                candle_core::DType::F16 => candle_core::CudaStorage::wrap_cuda_slice(
+                    unsafe { dev.alloc::<half::f16>(0) }?,
+                    dev,
+                ),
+                candle_core::DType::F32 => {
+                    candle_core::CudaStorage::wrap_cuda_slice(unsafe { dev.alloc::<f32>(0) }?, dev)
+                }
+                dtype => candle_core::bail!("unsupported additive RMSNorm dtype {dtype:?}"),
+            };
+            return Ok((out, xl.shape().clone()));
+        }
+        let func = dev.get_or_load_custom_func(
+            &format!("additive_rms_{}", x.dtype().as_str()),
+            CUDA_KERNEL_MODULE,
+            PTX,
+        )?;
+        let w = w.as_cuda_slice::<f32>()?.slice(wl.start_offset()..);
+        macro_rules! launch {
+            ($ty:ty) => {{
+                let input = x.as_cuda_slice::<$ty>()?.slice(xl.start_offset()..);
+                let mut out = unsafe { dev.alloc::<$ty>(count) }?;
+                let mut args = func.builder();
+                args.arg(&input).arg(&w).arg(&mut out);
+                candle_core::builder_arg!(args, cols as u32, self.eps);
+                unsafe {
+                    args.launch(LaunchConfig {
+                        grid_dim: ((count / cols).try_into()?, 1, 1),
+                        block_dim: (cols.min(1024).next_power_of_two() as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .w()?;
+                candle_core::CudaStorage::wrap_cuda_slice(out, dev)
+            }};
+        }
+        let out = match x.dtype() {
+            candle_core::DType::BF16 => launch!(half::bf16),
+            candle_core::DType::F16 => launch!(half::f16),
+            candle_core::DType::F32 => launch!(f32),
+            dtype => candle_core::bail!("unsupported additive RMSNorm dtype {dtype:?}"),
+        };
+        Ok((out, xl.shape().clone()))
+    }
+}
+
 impl CustomOp3 for FusedAddRmsNormBf16 {
     fn name(&self) -> &'static str {
         "hunyuan-fused-add-rmsnorm-bf16"
@@ -846,9 +1101,9 @@ impl CustomOp3 for FusedAddRmsNormBf16 {
         let ncols = *dims
             .last()
             .ok_or_else(|| candle_core::Error::Msg("RMSNorm input is scalar".into()))?;
-        if ncols != 1024 || weight_layout.shape().dims1()? != ncols {
+        if ncols == 0 || weight_layout.shape().dims1()? != ncols {
             candle_core::bail!(
-                "fused add+RMSNorm requires hidden width 1024, got input={:?} weight={:?}",
+                "fused add+RMSNorm requires matching row and weight widths, got input={:?} weight={:?}",
                 input_layout.shape(),
                 weight_layout.shape()
             )
@@ -856,25 +1111,59 @@ impl CustomOp3 for FusedAddRmsNormBf16 {
         let element_count = input_layout.shape().elem_count();
         let rows = element_count / ncols;
         let device = input.device().clone();
+        if rows == 0 {
+            let output = unsafe { device.alloc::<half::bf16>(0) }?;
+            let mut output_shape = Vec::with_capacity(dims.len() + 1);
+            output_shape.push(2);
+            output_shape.extend_from_slice(dims);
+            return Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(output, device),
+                Shape::from_dims(&output_shape),
+            ));
+        }
         let input = input.as_cuda_slice::<half::bf16>()?;
         let delta = delta.as_cuda_slice::<half::bf16>()?;
-        let weight = weight.as_cuda_slice::<half::bf16>()?;
+        let additive = weight.dtype() == candle_core::DType::F32;
         let input = input.slice(input_layout.start_offset()..);
         let delta = delta.slice(delta_layout.start_offset()..);
-        let weight = weight.slice(weight_layout.start_offset()..);
         let output = unsafe { device.alloc::<half::bf16>(2 * element_count) }?;
-        let function =
-            device.get_or_load_custom_func("add_rmsnorm_bf16", CUDA_KERNEL_MODULE, PTX)?;
+        let function = device.get_or_load_custom_func(
+            if additive {
+                "add_additive_rms_bf16"
+            } else {
+                "add_rmsnorm_bf16"
+            },
+            CUDA_KERNEL_MODULE,
+            PTX,
+        )?;
         let mut builder = function.builder();
         builder.arg(&input);
         builder.arg(&delta);
-        builder.arg(&weight);
+        let start = weight_layout.start_offset();
+        let (scale_f32, scale_bf16);
+        if additive {
+            scale_f32 = weight.as_cuda_slice::<f32>()?.slice(start..);
+            builder.arg(&scale_f32);
+        } else {
+            scale_bf16 = weight.as_cuda_slice::<half::bf16>()?.slice(start..);
+            builder.arg(&scale_bf16);
+        }
         builder.arg(&output);
         candle_core::builder_arg!(builder, ncols as u32, self.eps);
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
-                block_dim: (ncols as u32, 1, 1),
+                block_dim: (
+                    if additive {
+                        ncols.min(1024).next_power_of_two() as u32
+                    } else if ncols < 1024 {
+                        32
+                    } else {
+                        1024
+                    },
+                    1,
+                    1,
+                ),
                 shared_mem_bytes: 0,
             })
         }
@@ -925,8 +1214,9 @@ impl InplaceOp3 for FusedRopeBf16 {
         {
             candle_core::bail!("fused BF16 RoPE requires matching contiguous tensors")
         }
-        let (_, heads, query_len, head_dim) = output_layout.shape().dims4()?;
-        if !head_dim.is_multiple_of(2)
+        let (batch, heads, query_len, head_dim) = output_layout.shape().dims4()?;
+        if batch != 1
+            || !head_dim.is_multiple_of(2)
             || cos_sin_layout.shape().elem_count() != 2 * query_len * head_dim
         {
             candle_core::bail!(
@@ -943,6 +1233,9 @@ impl InplaceOp3 for FusedRopeBf16 {
         let input = input.slice(input_layout.start_offset()..);
         let cos_sin = cos_sin.slice(cos_sin_layout.start_offset()..);
         let count = heads * query_len * head_dim;
+        if count == 0 {
+            return Ok(());
+        }
         let function = device.get_or_load_custom_func("rope_bf16", CUDA_KERNEL_MODULE, PTX)?;
         let mut builder = function.builder();
         builder.arg(&mut output);
@@ -989,9 +1282,11 @@ impl InplaceOp3 for FusedXdRope {
         {
             candle_core::bail!("fused XDRoPE requires contiguous tensors")
         }
-        let (_, heads, query_len, head_dim) = output_layout.shape().dims4()?;
-        let (_, qkv_len, projection_width) = qkv_layout.shape().dims3()?;
-        if heads != self.num_heads
+        let (out_batch, heads, query_len, head_dim) = output_layout.shape().dims4()?;
+        let (qkv_batch, qkv_len, projection_width) = qkv_layout.shape().dims3()?;
+        if out_batch != 1
+            || qkv_batch != 1
+            || heads != self.num_heads
             || query_len != self.query_len
             || qkv_len != query_len
             || head_dim != self.head_dim
@@ -1014,6 +1309,9 @@ impl InplaceOp3 for FusedXdRope {
         let qkv = qkv.slice(qkv_layout.start_offset()..);
         let cos_sin = cos_sin.slice(cos_sin_layout.start_offset()..);
         let count = heads * query_len * head_dim;
+        if count == 0 {
+            return Ok(());
+        }
         let function = device.get_or_load_custom_func("xdrope_bf16", CUDA_KERNEL_MODULE, PTX)?;
         let mut builder = function.builder();
         builder.arg(&mut output);
@@ -1061,9 +1359,18 @@ impl InplaceOp3 for DynamicKvAppend {
         use candle_core::cuda_backend::WrapErr;
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 
-        let (_, num_heads, cache_len, head_dim) = cache_layout.shape().dims4()?;
-        let (_, source_heads, query_len, source_head_dim) = source_layout.shape().dims4()?;
-        if num_heads != source_heads
+        if !cache_layout.is_contiguous()
+            || !source_layout.is_contiguous()
+            || !lengths_layout.is_contiguous()
+        {
+            candle_core::bail!("dynamic KV append requires contiguous tensors")
+        }
+        let (cache_batch, num_heads, cache_len, head_dim) = cache_layout.shape().dims4()?;
+        let (source_batch, source_heads, query_len, source_head_dim) =
+            source_layout.shape().dims4()?;
+        if cache_batch != 1
+            || source_batch != 1
+            || num_heads != source_heads
             || head_dim != source_head_dim
             || query_len != self.query_len
             || cache_len != self.cache_len
@@ -1081,6 +1388,9 @@ impl InplaceOp3 for DynamicKvAppend {
         let lengths = lengths.as_cuda_slice::<u32>()?;
         let lengths = lengths.slice(lengths_layout.start_offset()..);
         let count = num_heads * query_len * head_dim;
+        if count == 0 {
+            return Ok(());
+        }
         macro_rules! launch {
             ($ty:ty, $function:literal) => {{
                 let cache = cache.as_cuda_slice_mut::<$ty>()?;
@@ -1141,9 +1451,17 @@ impl InplaceOp3 for DynamicPagedKvAppend {
         use candle_core::cuda_backend::WrapErr;
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 
+        if !cache_layout.is_contiguous()
+            || !source_layout.is_contiguous()
+            || !lengths_layout.is_contiguous()
+        {
+            candle_core::bail!("dynamic paged KV append requires contiguous tensors")
+        }
         let (blocks, page_size, num_heads, head_dim) = cache_layout.shape().dims4()?;
-        let (_, source_heads, query_len, source_head_dim) = source_layout.shape().dims4()?;
-        if num_heads != source_heads
+        let (source_batch, source_heads, query_len, source_head_dim) =
+            source_layout.shape().dims4()?;
+        if source_batch != 1
+            || num_heads != source_heads
             || head_dim != source_head_dim
             || query_len != self.query_len
             || blocks * page_size != self.cache_len
@@ -1168,6 +1486,9 @@ impl InplaceOp3 for DynamicPagedKvAppend {
         let source = source.slice(source_layout.start_offset()..);
         let lengths = lengths.slice(lengths_layout.start_offset()..);
         let count = num_heads * query_len * head_dim;
+        if count == 0 {
+            return Ok(());
+        }
         let function =
             device.get_or_load_custom_func("append_paged_kv_bf16", CUDA_KERNEL_MODULE, PTX)?;
         let mut builder = function.builder();
@@ -1192,7 +1513,123 @@ mod tests {
     use crate::runtime::cuda::ArgmaxFirstBf16;
     use candle_core::{DType, Device, Tensor};
 
+    #[test]
+    fn split_decode_matches_f32_gqa_for_ragged_prefixes() -> Result<()> {
+        use crate::runtime::attention::{
+            dynamic_batch_decode_attention, scaled_dot_product_attention_gqa,
+        };
+        let device = Device::new_cuda(0)?;
+        let capacity = 2048;
+        let lengths = [0u32, 1, 7, 65, 513, 2048];
+        for dtype in [DType::BF16, DType::F16] {
+            for batch in [1, 2, 4, 8] {
+                for dim in [64, 128, 256] {
+                    let shape = (batch, 2, capacity, dim);
+                    let k = Tensor::randn(0f32, 1., shape, &device)?.to_dtype(dtype)?;
+                    let v = Tensor::randn(0f32, 1., shape, &device)?.to_dtype(dtype)?;
+                    for groups in [1, 2, 4, 8] {
+                        let q = Tensor::randn(0f32, 2., (batch, 2 * groups, 1, dim), &device)?
+                            .to_dtype(dtype)?;
+                        let scale = (dim as f64).sqrt().recip();
+                        for base in (0..lengths.len()).step_by(batch) {
+                            let lens: Vec<_> = (0..batch)
+                                .map(|row| lengths[(base + row) % lengths.len()])
+                                .collect();
+                            // Include a nonzero storage offset, as for [0, end] graph inputs.
+                            let ends =
+                                Tensor::new([&[0u32][..], lens.as_slice()].concat(), &device)?
+                                    .narrow(0, 1, batch)?;
+                            let out = dynamic_batch_decode_attention(&q, &k, &v, &ends, scale)?
+                                .to_dtype(DType::F32)?;
+                            for (row, &end) in lens.iter().enumerate() {
+                                let actual = out.get(row)?.flatten_all()?.to_vec1::<f32>()?;
+                                if end == 0 {
+                                    assert!(actual.iter().all(|&x| x == 0.));
+                                    continue;
+                                }
+                                let prefix = |x: &Tensor| {
+                                    x.narrow(0, row, 1)?
+                                        .narrow(2, 0, end as usize)?
+                                        .to_dtype(DType::F32)
+                                };
+                                let expected = scaled_dot_product_attention_gqa(
+                                    &q.narrow(0, row, 1)?.to_dtype(DType::F32)?,
+                                    &prefix(&k)?,
+                                    &prefix(&v)?,
+                                    None,
+                                    scale,
+                                    false,
+                                    groups,
+                                )?
+                                .flatten_all()?
+                                .to_vec1::<f32>()?;
+                                let epsilon = if dtype == DType::BF16 {
+                                    1. / 128.
+                                } else {
+                                    1. / 1024.
+                                };
+                                for (x, y) in actual.into_iter().zip(expected) {
+                                    assert!(
+                                        (x - y).abs() <= epsilon * y.abs() + 0.00005,
+                                        "{dtype:?} B={batch} D={dim} groups={groups} length={end}: {x} vs {y}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "cuda")]
+    #[test]
+    fn residual_norm_matches_separate_ops_for_qwen_widths() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        for width in [128usize, 1024, 1536, 2560] {
+            let x = Tensor::arange(0u32, (2 * width) as u32, &device)?
+                .to_dtype(DType::F32)?
+                .affine(0.001, -0.75)?
+                .to_dtype(DType::BF16)?
+                .reshape((2, width))?;
+            let delta = x.affine(-0.3, 0.12)?;
+            let w = Tensor::arange(0u32, width as u32, &device)?
+                .to_dtype(DType::F32)?
+                .affine(0.00001, -0.003)?
+                .to_dtype(DType::BF16)?;
+            let sum = (&x + &delta)?;
+            for additive in [false, true] {
+                let (scale, reference) = if additive {
+                    let scale = (w.to_dtype(DType::F32)? + 1.)?;
+                    let f = sum.to_dtype(DType::F32)?;
+                    let rms = (f.sqr()?.mean_keepdim(1)? + 1.0e-6)?.sqrt()?;
+                    let norm = f
+                        .broadcast_div(&rms)?
+                        .broadcast_mul(&scale)?
+                        .to_dtype(DType::BF16)?;
+                    (scale, norm)
+                } else {
+                    (w.clone(), candle_nn::ops::rms_norm(&sum, &w, 1.0e-6)?)
+                };
+                let pair =
+                    x.apply_op3_no_bwd(&delta, &scale, &FusedAddRmsNormBf16 { eps: 1.0e-6 })?;
+                for (out, expected) in [(pair.get(0)?, &sum), (pair.get(1)?, &reference)] {
+                    assert_eq!(
+                        out.ne(expected)?
+                            .to_dtype(DType::U32)?
+                            .sum_all()?
+                            .to_scalar::<u32>()?,
+                        0
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn deterministic_bf16_argmax_keeps_first_index() -> Result<()> {
         let Ok(device) = Device::new_cuda(0) else {

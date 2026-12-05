@@ -1,3 +1,4 @@
+use crate::processors::contours::{Contour, find_contours};
 use crate::processors::geometry::{BoundingBox, MinAreaRect, Point};
 use crate::processors::types::ScoreMode;
 use clipper2_rust::{
@@ -6,7 +7,6 @@ use clipper2_rust::{
     offset::{EndType, JoinType},
 };
 use image::GrayImage;
-use imageproc::contours::{Contour, find_contours};
 use std::cmp::Ordering;
 use std::f32::consts::PI;
 
@@ -29,7 +29,7 @@ impl DBPostProcess {
         let dest_w_f = dest_width as f32;
         let dest_h_f = dest_height as f32;
 
-        let contours = find_contours::<u32>(bitmap);
+        let contours = find_contours(bitmap);
         let max_candidates = self.max_candidates;
         let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len().min(max_candidates));
         let mut scores: Vec<f32> = Vec::with_capacity(boxes.capacity());
@@ -39,7 +39,7 @@ impl DBPostProcess {
                 continue;
             }
 
-            let bbox = BoundingBox::from_contour(&contour);
+            let bbox = BoundingBox::from_contour_points(&contour.points);
             let epsilon = 0.002 * bbox.perimeter();
             let approx = bbox.approx_poly_dp(epsilon);
 
@@ -97,7 +97,7 @@ impl DBPostProcess {
         let dest_w_f = dest_width as f32;
         let dest_h_f = dest_height as f32;
 
-        let contours = find_contours::<u32>(bitmap);
+        let contours = find_contours(bitmap);
         let max_candidates = self.max_candidates;
         let mut boxes: Vec<BoundingBox> = Vec::with_capacity(contours.len().min(max_candidates));
         let mut scores: Vec<f32> = Vec::with_capacity(boxes.capacity());
@@ -121,13 +121,13 @@ impl DBPostProcess {
                 continue;
             }
 
-            let unclipped = self.unclip(&mini_box, unclip_ratio);
-            if unclipped.points.is_empty() {
-                continue;
-            }
-
-            let Some((box_points, sside)) = self.get_mini_boxes_from_points(&unclipped.points)
-            else {
+            let expanded = self
+                .expand_axis_quad(&mini_box, unclip_ratio, width_scale, height_scale)
+                .or_else(|| {
+                    let unclipped = self.unclip(&mini_box, unclip_ratio);
+                    self.get_mini_boxes_from_points(&unclipped.points)
+                });
+            let Some((box_points, sside)) = expanded else {
                 continue;
             };
             if sside < self.min_size + 2.0 {
@@ -149,12 +149,68 @@ impl DBPostProcess {
         (boxes, scores)
     }
 
+    /// For an axis-aligned rectangle the extrema of Clipper's rounded joins
+    /// are their tangent endpoints on the hundredth-pixel grid. Rotated joins
+    /// are quantized on both axes and can change the minimum-area orientation.
+    fn expand_axis_quad(
+        &self,
+        bbox: &BoundingBox,
+        ratio: f32,
+        sx: f32,
+        sy: f32,
+    ) -> Option<(Vec<Point>, f32)> {
+        let &[a, b, c, d] = bbox.points.as_slice() else {
+            return None;
+        };
+        if !(a.x == d.x
+            && b.x == c.x
+            && a.y == b.y
+            && c.y == d.y
+            && a.x < b.x
+            && a.y < d.y
+            && ratio.is_finite()
+            && ratio > 0.)
+        {
+            return None;
+        }
+        let (w, h) = (
+            f64::from(b.x) - f64::from(a.x),
+            f64::from(d.y) - f64::from(a.y),
+        );
+        let delta = 100. * w * h * f64::from(ratio) / (2. * (w + h));
+        if delta < 0.5 {
+            return None;
+        }
+        let edge = |v: f32, off: f64| (((f64::from(v) * 100.).round() + off).round() * 0.01) as f32;
+        let (left, right, top, bottom) = (
+            edge(a.x, -delta),
+            edge(b.x, delta),
+            edge(a.y, -delta),
+            edge(d.y, delta),
+        );
+        let side = (right - left).min(bottom - top);
+        // The reference rotates back through f32 even for a vertical support
+        // edge. Defer at a rounding or acceptance boundary.
+        let error = 32. * f32::EPSILON * (left.abs() + right.abs() + top.abs() + bottom.abs() + 1.);
+        if (side - self.min_size - 2.).abs() <= error
+            || [(left, sx), (right, sx), (top, sy), (bottom, sy)]
+                .into_iter()
+                .any(|(v, s)| ((v * s).fract().abs() - 0.5).abs() <= error * s)
+        {
+            return None;
+        }
+        Some((
+            BoundingBox::from_coords(left, top, right, bottom).points,
+            side,
+        ))
+    }
+
     /// PaddleX `get_mini_boxes(contour)` equivalent.
-    fn get_mini_boxes_from_contour(&self, contour: &Contour<u32>) -> Option<(Vec<Point>, f32)> {
+    fn get_mini_boxes_from_contour(&self, contour: &Contour) -> Option<(Vec<Point>, f32)> {
         let points = contour
             .points
             .iter()
-            .map(|p| Point::new(p.x as f32, p.y as f32))
+            .map(|&[x, y]| Point::new(x as f32, y as f32))
             .collect::<Vec<_>>();
         let simplified = Self::simplify_chain_points(&points);
         if simplified.len() >= 3 {
@@ -371,6 +427,51 @@ impl DBPostProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analytic_quads_match_clipper_at_page_resolution() {
+        let post = DBPostProcess::new(None, None, None, None, None, None, None);
+        let mut checked = 0;
+        for (w, h) in [(12., 6.), (127., 19.), (35., 35.), (318., 66.)] {
+            for ratio in [0.8, 1.4, 1.5, 2.] {
+                let bbox = BoundingBox::from_coords(8., 13., 8. + w, 13. + h);
+                let Some((fast, side)) = post.expand_axis_quad(&bbox, ratio, 1.7, 2.3) else {
+                    continue;
+                };
+                let (reference, ref_side) = post
+                    .get_mini_boxes_from_points(&post.unclip(&bbox, ratio).points)
+                    .unwrap();
+                let pixels = |points: Vec<Point>| {
+                    points
+                        .into_iter()
+                        .map(|p| ((p.x * 1.7).round() as i32, (p.y * 2.3).round() as i32))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(pixels(fast), pixels(reference));
+                assert_eq!(side >= post.min_size + 2., ref_side >= post.min_size + 2.);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 10);
+        // The ideal dilation of this rotated box has extreme rows 32 and 48.
+        // Quantization of the rounded joins moves them to 31 and 49.
+        let rect = MinAreaRect {
+            center: Point::new(50., 40.),
+            width: 22.,
+            height: 8.,
+            angle: 1.5,
+        };
+        let rotated = BoundingBox::new(rect.get_box_points());
+        assert!(post.expand_axis_quad(&rotated, 1.4, 1., 1.).is_none());
+        let (points, _) = post
+            .get_mini_boxes_from_points(&post.unclip(&rotated, 1.4).points)
+            .unwrap();
+        let rows: Vec<_> = points.iter().map(|p| p.y.round() as i32).collect();
+        assert_eq!(
+            (rows.iter().min(), rows.iter().max()),
+            (Some(&31), Some(&49))
+        );
+    }
 
     #[test]
     fn test_paddlex_order_mini_box_points() {

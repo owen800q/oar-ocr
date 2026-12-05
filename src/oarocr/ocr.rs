@@ -5,24 +5,19 @@
 //! preprocessing components.
 
 use super::builder_utils::{
-    apply_gpu_memory_budget, build_optional_adapter, default_cpu_region_batch_size,
-    resolve_device_batch_sizes, resolve_model_path, resolve_model_source,
+    apply_gpu_memory_budget, default_cpu_region_batch_size, resolve_device_batch_sizes,
+    resolve_model_path, resolve_model_source,
 };
 use super::reading;
 use oar_ocr_core::core::ModelSource;
 use oar_ocr_core::core::config::OrtSessionConfig;
 use oar_ocr_core::core::errors::OCRError;
-use oar_ocr_core::core::traits::OrtConfigurable;
-use oar_ocr_core::core::traits::adapter::{AdapterBuilder, ModelAdapter};
-use oar_ocr_core::core::traits::task::ImageTaskInput;
-use oar_ocr_core::domain::adapters::{
-    DocumentOrientationAdapter, DocumentOrientationAdapterBuilder, TextDetectionAdapter,
-    TextDetectionAdapterBuilder, TextLineOrientationAdapter, TextLineOrientationAdapterBuilder,
-    TextRecognitionAdapter, TextRecognitionAdapterBuilder, UVDocRectifierAdapter,
-    UVDocRectifierAdapterBuilder,
-};
-use oar_ocr_core::domain::tasks::{TextDetectionConfig, TextRecognitionConfig};
 use oar_ocr_core::models::classification::{LineRouterModel, ThaiNineModel};
+use oar_ocr_core::predictors::{
+    DocumentOrientationPredictor, DocumentRectificationPredictor, TextDetectionConfig,
+    TextDetectionPredictor, TextLineOrientationPredictor, TextRecognitionConfig,
+    TextRecognitionPredictor,
+};
 use oar_ocr_core::processors::BoundingBox;
 use reading::options::PageStages;
 pub use reading::options::{
@@ -38,12 +33,12 @@ type PageBoxes = (Vec<BoundingBox>, Vec<BoundingBox>);
 /// Internal structure holding the OCR pipeline adapters.
 #[derive(Debug)]
 pub(super) struct OCRPipeline {
-    pub(super) rectification_adapter: Option<UVDocRectifierAdapter>,
-    pub(super) document_orientation_adapter: Option<DocumentOrientationAdapter>,
-    pub(super) text_detection_adapter: TextDetectionAdapter,
-    pub(super) text_line_orientation_adapter: Option<TextLineOrientationAdapter>,
-    pub(super) text_recognition_adapter: TextRecognitionAdapter,
-    pub(super) secondary_recognizer: Option<(TextRecognitionAdapter, SecondaryRouting)>,
+    pub(super) rectification_adapter: Option<DocumentRectificationPredictor>,
+    pub(super) document_orientation_adapter: Option<DocumentOrientationPredictor>,
+    pub(super) text_detection_adapter: TextDetectionPredictor,
+    pub(super) text_line_orientation_adapter: Option<TextLineOrientationPredictor>,
+    pub(super) text_recognition_adapter: TextRecognitionPredictor,
+    pub(super) secondary_recognizer: Option<(TextRecognitionPredictor, SecondaryRouting)>,
     pub(super) scripts: Option<reading::scripts::ScriptModels>,
     pub(super) thai_nine: Option<ThaiNineModel>,
 }
@@ -148,6 +143,7 @@ pub struct OAROCRBuilder {
     ort_session_config: Option<OrtSessionConfig>,
     text_detection_config: Option<TextDetectionConfig>,
     text_recognition_config: Option<TextRecognitionConfig>,
+    recognition_width_bucketing: bool,
     image_batch_size: Option<usize>,
     region_batch_size: Option<usize>,
     gpu_memory_budget: Option<usize>,
@@ -255,6 +251,7 @@ impl OAROCRBuilder {
             ort_session_config: None,
             text_detection_config: None,
             text_recognition_config: None,
+            recognition_width_bucketing: false,
             image_batch_size: None,
             region_batch_size: None,
             gpu_memory_budget: None,
@@ -597,6 +594,13 @@ impl OAROCRBuilder {
         self
     }
 
+    /// Group dynamic-width CRNN inputs into 64-pixel widths to reuse convolution shapes.
+    /// This is opt-in because additional right padding can change CTC scores and text.
+    pub fn with_recognition_width_bucketing(mut self, enable: bool) -> Self {
+        self.recognition_width_bucketing = enable;
+        self
+    }
+
     /// Adds document image orientation classification to the pipeline.
     ///
     /// This component detects and corrects document orientation before text detection.
@@ -745,7 +749,6 @@ impl OAROCRBuilder {
     ///
     /// This instantiates all adapters and returns an `OAROCR` instance ready for prediction.
     pub fn build(mut self) -> Result<OAROCR, OCRError> {
-        apply_gpu_memory_budget(self.ort_session_config.as_mut(), self.gpu_memory_budget)?;
         if let Some(size) = self.image_batch_size {
             Self::validate_batch_size("image_batch_size", size)?;
         }
@@ -763,6 +766,7 @@ impl OAROCRBuilder {
         // models regress beyond four on Windows. Accelerators retain their
         // throughput-oriented adapter defaults (8 detection / 64 recognition).
         self.ort_session_config = self.ort_session_config.map(OrtSessionConfig::resolve_auto);
+        apply_gpu_memory_budget(self.ort_session_config.as_mut(), self.gpu_memory_budget)?;
         let cpu_region_batch_size =
             default_cpu_region_batch_size(Some(&text_recognition_model), None);
         let (image_batch_size, region_batch_size) = resolve_device_batch_sizes(
@@ -780,48 +784,65 @@ impl OAROCRBuilder {
             None => read_character_dict(&self.character_dict_path)?,
         };
 
-        // Build document rectification adapter if enabled
-        let rectification_adapter = build_optional_adapter(
-            self.document_rectification_model.as_ref(),
-            self.ort_session_config.as_ref(),
-            UVDocRectifierAdapterBuilder::new,
-        )?;
+        // Build document rectification predictor if enabled
+        let rectification_adapter = self
+            .document_rectification_model
+            .as_ref()
+            .map(|src| {
+                let mut b = DocumentRectificationPredictor::builder();
+                if let Some(ort) = &self.ort_session_config {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(resolve_model_source(src)?)
+            })
+            .transpose()?;
 
-        // Build document orientation adapter if enabled
-        let document_orientation_adapter = build_optional_adapter(
-            self.document_orientation_model.as_ref(),
-            self.ort_session_config.as_ref(),
-            DocumentOrientationAdapterBuilder::new,
-        )?;
+        // Build document orientation predictor if enabled
+        let document_orientation_adapter = self
+            .document_orientation_model
+            .as_ref()
+            .map(|src| {
+                let mut b = DocumentOrientationPredictor::builder();
+                if let Some(ort) = &self.ort_session_config {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(resolve_model_source(src)?)
+            })
+            .transpose()?;
 
-        // Build text detection adapter (required)
-        let mut detection_builder = TextDetectionAdapterBuilder::new()
+        // Build text detection predictor (required)
+        let mut detection_builder = TextDetectionPredictor::builder()
             .preprocessing(self.stages.detection_preprocessing)
-            .geometry(self.stages.db_geometry);
+            .geometry(self.stages.db_geometry)
+            .with_config(self.effective_text_detection_config());
 
         if let Some(ref ort_config) = self.ort_session_config {
             detection_builder = detection_builder.with_ort_config(ort_config.clone());
         }
 
-        detection_builder = detection_builder.with_config(self.effective_text_detection_config());
-
-        // Pass text_type to detection adapter for proper preprocessing configuration
         if let Some(ref text_type) = self.text_type {
             detection_builder = detection_builder.text_type(text_type.clone());
         }
 
         let text_detection_adapter = detection_builder.build(text_detection_model)?;
 
-        // Build text line orientation adapter if enabled
-        let text_line_orientation_adapter = build_optional_adapter(
-            self.text_line_orientation_model.as_ref(),
-            self.ort_session_config.as_ref(),
-            TextLineOrientationAdapterBuilder::new,
-        )?;
+        // Build text line orientation predictor if enabled
+        let text_line_orientation_adapter = self
+            .text_line_orientation_model
+            .as_ref()
+            .map(|src| {
+                let mut b = TextLineOrientationPredictor::builder();
+                if let Some(ort) = &self.ort_session_config {
+                    b = b.with_ort_config(ort.clone());
+                }
+                b.build(resolve_model_source(src)?)
+            })
+            .transpose()?;
 
-        // Build text recognition adapter (required)
+        // Build text recognition predictor (required)
         let build_recognizer = |source, dict| {
-            let mut builder = TextRecognitionAdapterBuilder::new()
+            let mut builder = TextRecognitionPredictor::builder()
+                .with_width_bucketing(self.recognition_width_bucketing)
                 .character_dict(dict)
                 .return_word_box(self.return_word_box);
             if let Some(config) = &self.ort_session_config {
@@ -1083,7 +1104,7 @@ impl OAROCR {
                 .into_iter()
                 .zip(&inputs)
                 .map(|(page, (image, _))| {
-                    self.finish_page(image, page, &nalgebra::Matrix3::identity())
+                    self.finish_page(image, page, &reading::IDENTITY)
                         .map(|(regions, rows)| (regions, rows, 0))
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -1127,17 +1148,19 @@ impl OAROCR {
         if images.is_empty() {
             return Ok(Vec::new());
         }
+        let image_refs: Vec<_> = images.iter().map(AsRef::as_ref).collect();
         if self.stages.read_faint_tokens {
-            let images: Vec<_> = images.iter().map(AsRef::as_ref).collect();
             let detected = self
                 .pipeline
                 .text_detection_adapter
-                .detect_with_faint(&images)?;
+                .detect_with_faint(&image_refs)?;
             return Ok(detected.into_iter().map(|d| (d.lines, d.faint)).collect());
         }
 
-        let input = ImageTaskInput::from_arc_images(images);
-        let det = self.pipeline.text_detection_adapter.execute(input, None)?;
+        let det = self
+            .pipeline
+            .text_detection_adapter
+            .predict_refs(&image_refs)?;
 
         Ok(det
             .detections
@@ -1150,8 +1173,10 @@ impl OAROCR {
         &self,
         image: &Arc<image::RgbImage>,
     ) -> Result<Vec<BoundingBox>, OCRError> {
-        let input = ImageTaskInput::from_arc_images(vec![Arc::clone(image)]);
-        let det = self.pipeline.text_detection_adapter.execute(input, None)?;
+        let det = self
+            .pipeline
+            .text_detection_adapter
+            .predict_refs(&[image.as_ref()])?;
         Ok(det
             .detections
             .into_iter()
@@ -1171,9 +1196,10 @@ impl OAROCR {
             return Ok(Vec::new());
         }
         let n = images.len();
-        let orient = adapter.execute(ImageTaskInput::from_arc_images(images), None)?;
+        let refs: Vec<_> = images.iter().map(AsRef::as_ref).collect();
+        let orient = adapter.predict_refs(&refs)?;
         let mut angles: Vec<_> = orient
-            .classifications
+            .orientations
             .iter()
             .map(|classes| classes.first().map(|c| c.class_id as f32 * 180.))
             .collect();

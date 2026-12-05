@@ -6,13 +6,9 @@ use super::{
 };
 use super::{CtcDecoding, RecognitionPreprocessing};
 use image::{RgbImage, imageops};
-use oar_ocr_core::core::{
-    constants::DEFAULT_REC_IMAGE_SHAPE,
-    traits::{adapter::ModelAdapter, task::ImageTaskInput},
-};
 use oar_ocr_core::{
     core::OCRError,
-    domain::adapters::TextRecognitionAdapter,
+    predictors::TextRecognitionPredictor,
     processors::{BoundingBox, raster},
 };
 use std::sync::Arc;
@@ -21,7 +17,7 @@ impl OAROCR {
     pub(super) fn recognize(
         &self,
         crops: &[Arc<RgbImage>],
-        model: &TextRecognitionAdapter,
+        model: &TextRecognitionPredictor,
     ) -> Result<Vec<Reading>, OCRError> {
         let batch_size = self
             .region_batch_size
@@ -57,15 +53,10 @@ impl OAROCR {
                 .collect());
         }
         let aspect = |i: usize| crops[i].width() as f32 / crops[i].height().max(1) as f32;
-        let mut indices: Vec<_> = (0..crops.len()).collect();
-        indices.sort_by(|&a, &b| aspect(a).total_cmp(&aspect(b)));
         let mut readings = vec![Reading::default(); crops.len()];
-        for ids in indices.chunks(batch_size) {
-            let base = DEFAULT_REC_IMAGE_SHAPE[2] as f32 / DEFAULT_REC_IMAGE_SHAPE[1] as f32;
-            let max_ratio = ids.iter().fold(base, |acc, &i| acc.max(aspect(i)));
-            let input =
-                ImageTaskInput::from_arc_images(ids.iter().map(|&i| crops[i].clone()).collect());
-            let rec = model.execute(input, None)?;
+        for (ids, max_ratio) in model.recognition_batches(crops, batch_size) {
+            let refs: Vec<&RgbImage> = ids.iter().map(|&i| crops[i].as_ref()).collect();
+            let rec = model.predict_refs(&refs)?;
             for (j, (&i, text)) in ids.iter().zip(rec.texts).enumerate() {
                 readings[i] = Reading {
                     text,
@@ -225,7 +216,7 @@ pub(super) fn split(img: &RgbImage, q: &Quad) -> Option<Vec<Quad>> {
 }
 
 pub(super) fn words(read: &Reading, q: &Quad, back: &Transform, thai: bool) -> Vec<BoundingBox> {
-    let quad = q.map(|p| p.cast::<f64>());
+    let quad = q.map(|p| p.map(f64::from));
     let whole = || vec![super::box_from_pixels(geometry::back_quad(quad, back))];
     let Some(frames) = &read.frames else {
         return whole();
