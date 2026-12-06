@@ -10,8 +10,8 @@ use crate::runtime::cuda::dynamic_kv::{DynamicKvAppend, FusedXdRope, FusedXdRope
 use crate::runtime::decoder_graph::decoder_cache_capacity;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
-    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs,
-    capture_decoder_graph, cuda_graph_error, decoder_attention_is_causal, drop_and_drain,
+    CudaGraphDrainGuard, CudaGraphKvLengths, DecoderCudaGraph, DecoderGraphInputs, GraphSlot,
+    capture_decoder_graph, cuda_graph_error, drop_and_drain,
 };
 use crate::runtime::layers::{SwiGluMlp, residual_rms_norm};
 use crate::runtime::tensor::apply_rotary_f32;
@@ -451,33 +451,16 @@ impl HunyuanAttention {
             .inplace_op3(v, kv_lengths, &append)
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic value cache append", e))?;
 
-        let q = q
-            .squeeze(0)
-            .and_then(|x| x.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic Q layout", e))?;
-        let cache_k = cache_k
-            .squeeze(0)
-            .and_then(|x| x.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic K layout", e))?;
-        let cache_v = cache_v
-            .squeeze(0)
-            .and_then(|x| x.transpose(0, 1))
-            .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic V layout", e))?;
-        let output = candle_flash_attn::flash_attn_varlen(
-            &q,
+        let output = crate::runtime::attention::dynamic_decode_attention(
+            q,
             &cache_k,
             &cache_v,
             query_lengths,
             kv_lengths,
-            query_len,
-            cache_len,
-            self.scaling as f32,
-            decoder_attention_is_causal(query_len),
+            None,
+            self.scaling,
         )
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic flash attention", e))?
-        .transpose(0, 1)
-        .and_then(|x| x.unsqueeze(0))
-        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic attention layout", e))?;
+        .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "dynamic decode attention", e))?;
         self.project_attention_output(&output, model_dtype, batch, query_len)
     }
 
@@ -665,7 +648,7 @@ pub struct HunyuanLlm {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
-    decode_graph: RefCell<Option<DecoderCudaGraph<TargetGraphInputs>>>,
+    decode_graph: GraphSlot<DecoderCudaGraph<TargetGraphInputs>>,
     embed_tokens: candle_nn::Embedding,
     layers: Vec<HunyuanDecoderLayer>,
     norm: candle_nn::RmsNorm,
@@ -738,7 +721,7 @@ impl HunyuanLlm {
             #[cfg(feature = "cuda")]
             cuda_graphs: true,
             #[cfg(feature = "cuda")]
-            decode_graph: RefCell::new(None),
+            decode_graph: GraphSlot::default(),
             embed_tokens,
             layers,
             norm,
@@ -1164,7 +1147,7 @@ impl HunyuanLlm {
         sin_template: &Tensor,
         aux_layer_ids: &[usize],
     ) -> Result<(), Error> {
-        if self.decode_graph.borrow().is_some() {
+        if self.decode_graph.is_some() {
             return Ok(());
         }
         let device = self.decode_cos.device();
@@ -1206,7 +1189,7 @@ impl HunyuanLlm {
             cache_len,
         )?;
         self.clear_kv_cache();
-        *self.decode_graph.borrow_mut() = Some(graph);
+        self.decode_graph.replace(graph);
         Ok(())
     }
 
@@ -1236,9 +1219,7 @@ impl HunyuanLlm {
         // Eager cache growth reallocates the storage whose raw pointers were
         // captured by the graph. Dropping it before growth also prevents a
         // stale replay after the logical cache is reset for another document.
-        if let Some(graph) = self.decode_graph.borrow_mut().take() {
-            graph.dispose();
-        }
+        self.decode_graph.clear();
     }
 
     /// Drop any captured target-decoder CUDA graph.
@@ -1265,15 +1246,6 @@ impl HunyuanLlm {
         self.layers
             .first()
             .map_or(0, HunyuanDecoderLayer::kv_cache_len)
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Drop for HunyuanLlm {
-    fn drop(&mut self) {
-        // A cached graph must go through dispose: plainly dropping it returns
-        // graph-bound buffers to the allocator and poisons it.
-        self.invalidate_cuda_graph();
     }
 }
 

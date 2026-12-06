@@ -45,6 +45,7 @@ pub(crate) struct ParsedPage {
 
 /// Configuration for the unified document parser.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DocParserConfig {
     /// Adds extra padding around each detected region before cropping.
     pub crop_pad_ratio: f32,
@@ -59,6 +60,44 @@ pub struct DocParserConfig {
     /// Centre captions and tables with inline HTML in markdown output, as the
     /// PaddleOCR-VL reference does.
     pub markdown_pretty: bool,
+}
+
+impl DocParserConfig {
+    /// Set extra padding ratio added around each detected region before cropping.
+    pub fn with_crop_pad_ratio(mut self, ratio: f32) -> Self {
+        self.crop_pad_ratio = ratio;
+        self
+    }
+
+    /// Set the maximum generated tokens per region.
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Set whether to skip auxiliary regions (headers, footers, asides, numbers).
+    pub fn with_skip_auxiliary_regions(mut self, skip: bool) -> Self {
+        self.skip_auxiliary_regions = skip;
+        self
+    }
+
+    /// Set whether to drop PP-DocBlockLayout region blocks.
+    pub fn with_skip_region_blocks(mut self, skip: bool) -> Self {
+        self.skip_region_blocks = skip;
+        self
+    }
+
+    /// Set labels to ignore when rendering markdown.
+    pub fn with_markdown_ignore_labels(mut self, labels: Vec<String>) -> Self {
+        self.markdown_ignore_labels = labels;
+        self
+    }
+
+    /// Set whether to use inline HTML alignment in markdown output.
+    pub fn with_markdown_pretty(mut self, pretty: bool) -> Self {
+        self.markdown_pretty = pretty;
+        self
+    }
 }
 
 impl Default for DocParserConfig {
@@ -617,30 +656,41 @@ impl<'a, B: RecognitionBackend + ?Sized> DocParser<'a, B> {
                 })
                 .ok()
             };
-            let stacked = if let Some(group) = group_by_first.get(&idx) {
-                let crops: Vec<_> = group
-                    .indices
-                    .iter()
-                    .copied()
-                    .filter_map(&mut crop)
-                    .collect();
+            let cropped = if let Some(group) = group_by_first.get(&idx) {
+                let mut first_crop_pos = None;
+                let mut crops = Vec::with_capacity(group.indices.len());
+                let mut all_cropped = true;
+                for &index in &group.indices {
+                    if let Some(img) = crop(index) {
+                        if index == idx {
+                            first_crop_pos = Some(crops.len());
+                        }
+                        crops.push(img);
+                    } else {
+                        all_cropped = false;
+                    }
+                }
                 if crops.is_empty() {
                     continue;
                 }
                 let width = crops.iter().map(RgbImage::width).max().unwrap_or(0);
                 let height: u32 = crops.iter().map(RgbImage::height).sum();
-                if crops.len() > 1 && width > 0 && (height as f32 / width as f32) < 3.0 {
+                if all_cropped
+                    && crops.len() > 1
+                    && width > 0
+                    && (height as f32 / width as f32) < 3.0
+                {
                     for &index in &group.indices {
                         merged[index] = true;
                     }
                     Some(merge_images_vertically(&crops, &group.aligns))
                 } else {
-                    None
+                    first_crop_pos.map(|pos| crops.swap_remove(pos))
                 }
             } else {
-                None
+                crop(idx)
             };
-            let Some(mut cropped) = stacked.or_else(|| crop(idx)) else {
+            let Some(mut cropped) = cropped else {
                 continue;
             };
 
@@ -968,25 +1018,37 @@ fn merge_images_vertically(images: &[RgbImage], aligns: &[MergeAlign]) -> RgbIma
         return images[0].clone();
     }
 
-    let mut merged = images[0].clone();
-    for (i, img2) in images.iter().enumerate().skip(1) {
+    // Resolve each tile's final canvas coordinates in O(N) integer math so the
+    // output buffer is allocated once and every tile is copied once.
+    let mut xs = vec![0i64; images.len()];
+    let mut ys = vec![0i64; images.len()];
+    let mut cur_w = images[0].width();
+    let mut cur_h = images[0].height();
+    for (i, img) in images.iter().enumerate().skip(1) {
         let align = aligns.get(i - 1).copied().unwrap_or(MergeAlign::Center);
-        let w = merged.width().max(img2.width());
-        let h = merged.height() + img2.height();
-        let mut new_img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
-
-        let (x1, x2) = match align {
+        let next_w = cur_w.max(img.width());
+        let (shift_prev, x_cur) = match align {
             MergeAlign::Center => (
-                ((w - merged.width()) / 2) as i64,
-                ((w - img2.width()) / 2) as i64,
+                ((next_w - cur_w) / 2) as i64,
+                ((next_w - img.width()) / 2) as i64,
             ),
-            MergeAlign::Right => ((w - merged.width()) as i64, (w - img2.width()) as i64),
+            MergeAlign::Right => ((next_w - cur_w) as i64, (next_w - img.width()) as i64),
             MergeAlign::Left => (0, 0),
         };
+        if shift_prev != 0 {
+            for x in &mut xs[..i] {
+                *x += shift_prev;
+            }
+        }
+        xs[i] = x_cur;
+        ys[i] = cur_h as i64;
+        cur_w = next_w;
+        cur_h += img.height();
+    }
 
-        imageops::overlay(&mut new_img, &merged, x1, 0);
-        imageops::overlay(&mut new_img, img2, x2, merged.height() as i64);
-        merged = new_img;
+    let mut merged = RgbImage::from_pixel(cur_w, cur_h, Rgb([255, 255, 255]));
+    for (img, (x, y)) in images.iter().zip(xs.into_iter().zip(ys)) {
+        imageops::overlay(&mut merged, img, x, y);
     }
     merged
 }
