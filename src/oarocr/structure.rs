@@ -8,12 +8,11 @@ use super::builder_utils::{
     apply_gpu_memory_budget, default_cpu_region_batch_size, resolve_device_batch_sizes,
     resolve_model_path, resolve_model_source,
 };
-use crate::processors::BoundingBox;
-use oar_ocr_core::core::config::OrtSessionConfig;
-use oar_ocr_core::core::{ModelSource, OCRError};
-use oar_ocr_core::domain::structure::{StructureResult, TableResult, TableType};
-pub use oar_ocr_core::predictors::PageDeformation;
-use oar_ocr_core::predictors::{
+use crate::core::config::OrtSessionConfig;
+use crate::core::{ModelSource, OCRError};
+use crate::domain::structure::{StructureResult, TableResult, TableType};
+pub use crate::predictors::PageDeformation;
+use crate::predictors::{
     DocumentOrientationPredictor, DocumentRectificationPredictor, FormulaModelKind,
     FormulaRecognitionConfig, FormulaRecognitionPredictor, LayoutDetectionConfig,
     LayoutDetectionElement, LayoutDetectionPredictor, LayoutModelConfig, MergeBboxMode,
@@ -23,6 +22,7 @@ use oar_ocr_core::predictors::{
     TextDetectionConfig, TextDetectionPredictor, TextLineOrientationPredictor,
     TextRecognitionConfig, TextRecognitionPredictor,
 };
+use crate::processors::BoundingBox;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -157,12 +157,10 @@ pub struct OARStructureBuilder {
     character_dict_path: Option<PathBuf>,
 
     // Model name presets for loading correct pre/post processors
-    region_model_name: Option<String>,
     wired_table_structure_model_name: Option<String>,
     wireless_table_structure_model_name: Option<String>,
     wired_table_cell_model_name: Option<String>,
     wireless_table_cell_model_name: Option<String>,
-    text_detection_model_name: Option<String>,
     text_recognition_model_name: Option<String>,
 
     // Configuration
@@ -208,7 +206,7 @@ fn layout_model_config_for(name: &str) -> LayoutModelConfig {
 /// Turns CUDA arena shrinkage on for a CUDA session config unless the caller
 /// already chose a value; CPU-only configs are left untouched.
 fn default_arena_shrinkage(config: &mut OrtSessionConfig) {
-    use oar_ocr_core::core::config::OrtExecutionProvider;
+    use crate::core::config::OrtExecutionProvider;
     let uses_cuda = config
         .execution_providers
         .iter()
@@ -274,12 +272,10 @@ impl OARStructureBuilder {
             text_line_orientation_model: None,
             text_recognition_model: None,
             character_dict_path: None,
-            region_model_name: None,
             wired_table_structure_model_name: None,
             wireless_table_structure_model_name: None,
             wired_table_cell_model_name: None,
             wireless_table_cell_model_name: None,
-            text_detection_model_name: None,
             text_recognition_model_name: None,
             ort_session_config: None,
             layout_detection_config: None,
@@ -303,9 +299,9 @@ impl OARStructureBuilder {
     /// recognition (the structure pipeline OCRs many small region crops, where
     /// the tiny recognizer's throughput wins and the larger layout and table
     /// models already dominate memory), PP-LCNet table classification,
-    /// SLANeXt wired and SLANet+ wireless table structure recognition, the
-    /// RT-DETR-L wired cell detector, and the Chinese table structure
-    /// dictionary. With the `auto-download` feature the names resolve through
+    /// SLANeXt wired and SLANet+ wireless table structure recognition, and
+    /// the Chinese table structure dictionary. With the `auto-download` feature
+    /// the names resolve through
     /// the model registry; without it they resolve as local paths like any
     /// other model source. The returned builder is ordinary, so every setter
     /// can still override anything.
@@ -332,7 +328,6 @@ impl OARStructureBuilder {
             .with_table_classification("pp-lcnet_x1_0_table_cls.onnx")
             .with_wired_table_structure("slanext_wired.onnx")
             .with_wireless_table_structure("slanet_plus.onnx")
-            .with_wired_table_cell_detection("rt-detr-l_wired_table_cell_det.onnx")
             .table_structure_dict_path("table_structure_dict_ch.txt")
     }
 
@@ -539,12 +534,6 @@ impl OARStructureBuilder {
         /// An unrecognized name logs a warning and falls back to the default preset.
         layout_model_name(name: impl Into<String>) => layout_model_name;
 
-        /// Sets the region detection model name preset.
-        ///
-        /// This is used to load the correct preprocessing/postprocessing for the region
-        /// detection model. Supported presets: `PP-DocBlockLayout`.
-        region_model_name(name: impl Into<String>) => region_model_name;
-
         /// Sets the reported model name for the wired table structure model
         /// (e.g. `SLANeXt_wired`).
         ///
@@ -565,11 +554,6 @@ impl OARStructureBuilder {
         /// Sets the reported model name for the wireless table cell detector
         /// (e.g. `RT-DETR-L_wireless_table_cell_det`). Identification metadata only.
         wireless_table_cell_model_name(name: impl Into<String>) => wireless_table_cell_model_name;
-
-        /// Sets the reported model name for the text detector
-        /// (e.g. `PP-OCRv5_server_det`). Identification metadata only: detection
-        /// behavior is driven by the config and the ONNX model.
-        text_detection_model_name(name: impl Into<String>) => text_detection_model_name;
 
         /// Sets the reported model name for the text recognizer
         /// (e.g. `PP-OCRv5_server_rec`). Identification metadata only: recognition
@@ -714,7 +698,7 @@ impl OARStructureBuilder {
             if let Some(config) = &self.ort_session_config {
                 ocr = ocr.ort_session(config.clone());
             }
-            let layout_net = oar_ocr_core::models::layout_net::LayoutNetModel::new(
+            let layout_net = crate::models::layout_net::LayoutNetModel::new(
                 resolve_model_source(&self.layout_detection_model)?,
                 self.ort_session_config
                     .clone()
@@ -780,7 +764,7 @@ impl OARStructureBuilder {
                 Some(Ok(FormulaModelKind::UniMERNet))
             );
         if uses_pp_formulanet {
-            use oar_ocr_core::core::config::OrtExecutionProvider;
+            use crate::core::config::OrtExecutionProvider;
             let uses_cuda = self
                 .formula_ort_session_config
                 .as_ref()
@@ -796,7 +780,7 @@ impl OARStructureBuilder {
                     })
                 });
             if uses_cuda {
-                oar_ocr_core::core::inference::ensure_cuda_launch_blocking();
+                crate::core::inference::ensure_cuda_launch_blocking();
             }
         }
 
@@ -1276,14 +1260,8 @@ impl OARStructure {
         image_path: impl Into<PathBuf>,
     ) -> Result<StructureDetailedResult, OCRError> {
         let image_path = image_path.into();
-        let image = image::open(&image_path).map_err(|e| OCRError::InvalidInput {
-            message: format!(
-                "failed to load image from '{}': {}",
-                image_path.display(),
-                e
-            ),
-        })?;
-        let mut result = self.predict_image_detailed(image.to_rgb8())?;
+        let image = crate::utils::load_image(&image_path)?;
+        let mut result = self.predict_image_detailed(image)?;
         result.structure.input_path = std::sync::Arc::from(image_path.to_string_lossy().as_ref());
         Ok(result)
     }
@@ -1407,7 +1385,7 @@ impl DetectionStructure {
     fn layout_elements_from_detection(
         elements: &[LayoutDetectionElement],
     ) -> Vec<crate::domain::structure::LayoutElement> {
-        use oar_ocr_core::domain::structure::LayoutElementType;
+        use crate::domain::structure::LayoutElementType;
 
         elements
             .iter()
@@ -1440,9 +1418,9 @@ impl DetectionStructure {
         text_recognition_adapter: &TextRecognitionPredictor,
         region_batch_size: usize,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::domain::structure::LayoutElementType;
-        use oar_ocr_core::processors::BoundingBox;
-        use oar_ocr_core::utils::BBoxCrop;
+        use crate::domain::structure::LayoutElementType;
+        use crate::processors::BoundingBox;
+        use crate::utils::BBoxCrop;
 
         if text_regions.is_empty() || layout_elements.is_empty() {
             return Ok(());
@@ -1605,7 +1583,7 @@ impl DetectionStructure {
         text_recognition_adapter: &TextRecognitionPredictor,
         batch_size: usize,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::processors::BoundingBox;
+        use crate::processors::BoundingBox;
 
         let cells: Vec<_> = tables
             .iter()
@@ -1730,8 +1708,8 @@ impl DetectionStructure {
         page_image: &image::RgbImage,
         layout_elements: &mut Vec<crate::domain::structure::LayoutElement>,
     ) -> Result<(), OCRError> {
-        use oar_ocr_core::domain::structure::{LayoutElement, LayoutElementType};
-        use oar_ocr_core::utils::BBoxCrop;
+        use crate::domain::structure::{LayoutElement, LayoutElementType};
+        use crate::utils::BBoxCrop;
 
         let Some(ref seal_adapter) = self.pipeline.seal_text_detection_adapter else {
             return Ok(());
@@ -2157,7 +2135,7 @@ impl DetectionStructure {
                     }
                     detection_boxes = split;
                 }
-                detection_boxes = oar_ocr_core::processors::sort_quad_boxes(&detection_boxes);
+                detection_boxes = crate::processors::sort_quad_boxes(&detection_boxes);
             }
 
             if !detection_boxes.is_empty() {
@@ -2291,8 +2269,8 @@ impl DetectionStructure {
         images: Vec<image::RgbImage>,
         batched: bool,
     ) -> Vec<Result<StructureDetailedResult, OCRError>> {
-        use oar_ocr_core::domain::structure::FormulaResult;
-        use oar_ocr_core::utils::BBoxCrop;
+        use crate::domain::structure::FormulaResult;
+        use crate::utils::BBoxCrop;
 
         let image_batch_size = self
             .pipeline
@@ -2361,7 +2339,7 @@ impl DetectionStructure {
 
         if let Some(ref formula_adapter) = self.pipeline.formula_recognition_adapter {
             let mut all_crops: Vec<image::RgbImage> = Vec::new();
-            let mut crop_meta: Vec<(usize, oar_ocr_core::processors::BoundingBox)> = Vec::new();
+            let mut crop_meta: Vec<(usize, crate::processors::BoundingBox)> = Vec::new();
 
             for (page_idx, prepared) in prepared_pages.iter().enumerate() {
                 let prepared = match prepared {
@@ -2523,13 +2501,7 @@ mod tests {
                 .and_then(|m| m.as_path()),
             Some(std::path::Path::new("slanet_plus.onnx"))
         );
-        assert_eq!(
-            builder
-                .wired_table_cell_model
-                .as_ref()
-                .and_then(|m| m.as_path()),
-            Some(std::path::Path::new("rt-detr-l_wired_table_cell_det.onnx"))
-        );
+        assert!(builder.wired_table_cell_model.is_none());
         assert_eq!(
             builder.table_structure_dict_path.as_deref(),
             Some(std::path::Path::new("table_structure_dict_ch.txt"))
@@ -2588,7 +2560,7 @@ mod tests {
 
     #[test]
     fn arena_shrinkage_defaults_on_for_cuda_only() {
-        use oar_ocr_core::core::config::OrtExecutionProvider;
+        use crate::core::config::OrtExecutionProvider;
         let cuda = || OrtExecutionProvider::CUDA {
             device_id: None,
             gpu_mem_limit: None,
