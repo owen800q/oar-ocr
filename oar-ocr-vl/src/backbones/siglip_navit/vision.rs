@@ -2,6 +2,7 @@ use super::SiglipNavitConfig;
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::ParallelLinear;
+use crate::runtime::layers::{add_channel_bias, linear_forward};
 use crate::runtime::tensor::{apply_rotary_f32, gelu_tanh};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::Module;
@@ -161,6 +162,67 @@ impl VisionAttention {
         })
     }
 
+    fn project_heads(
+        &self,
+        hidden_states: &Tensor,
+        rope_emb: Option<(&Tensor, &Tensor)>,
+    ) -> Result<(Tensor, Tensor, Tensor), Error> {
+        let (b, seq, _) = hidden_states
+            .dims3()
+            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision projection shape", e))?;
+        let shape = (b, seq, self.num_heads, self.head_dim);
+        let project = || -> candle_core::Result<[Tensor; 3]> {
+            let [q, k, v] = self.qkv.forward(hidden_states)?;
+            Ok([q.reshape(shape)?, k.reshape(shape)?, v.reshape(shape)?])
+        };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (q, k, v) = if hidden_states.device().is_metal() {
+            let packed = self
+                .qkv
+                .forward_packed(hidden_states)
+                .and_then(|t| t.reshape((b, seq, 3, self.num_heads, self.head_dim)))
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision packed QKV", e))?;
+            if let Some(result) = crate::runtime::metal::ops::try_pack_qkv(&packed, rope_emb, None)
+            {
+                return result
+                    .and_then(crate::runtime::tensor::unpack_vision_heads)
+                    .map_err(|e| {
+                        candle_to_ocr_inference(self.model_name, "vision packed heads", e)
+                    });
+            }
+            let part = |i| {
+                packed
+                    .i((.., .., i, .., ..))
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV slice", e))
+            };
+            (part(0usize)?, part(1usize)?, part(2usize)?)
+        } else {
+            let [q, k, v] =
+                project().map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
+            (q, k, v)
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let [q, k, v] =
+            project().map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
+        let (q, k) = if let Some((cos, sin)) = rope_emb {
+            // (seq, head_dim) -> (1, seq, 1, head_dim)
+            let layout = |table: &Tensor| {
+                table
+                    .unsqueeze(0)
+                    .and_then(|table| table.unsqueeze(2))
+                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision rope layout", e))
+            };
+            apply_rotary_f32(&q, &k, &layout(cos)?, &layout(sin)?, self.model_name)?
+        } else {
+            (q, k)
+        };
+        let heads = |x: Tensor| {
+            x.transpose(1, 2)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attention heads", e))
+        };
+        Ok((heads(q)?, heads(k)?, heads(v)?))
+    }
+
     fn forward(
         &self,
         hidden_states: &Tensor,
@@ -170,91 +232,25 @@ impl VisionAttention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision attn dims3", e))?;
 
-        let [q, k, v] = self
-            .qkv
-            .forward(hidden_states)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV", e))?;
-        let shape = (b, seq, self.num_heads, self.head_dim);
-        let reshape = |x: Tensor| {
-            x.reshape(shape)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision QKV reshape", e))
-        };
-        let q = reshape(q)?;
-        let k = reshape(k)?;
-        let v = reshape(v)?
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v transpose", e))?
-            .contiguous()
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision v contiguous", e))?;
-
-        // Apply rotary embeddings if provided
-        let (q, k) = if let Some((cos, sin)) = rope_emb {
-            // (seq, head_dim) -> (1, seq, 1, head_dim)
-            let layout = |table: &Tensor| {
-                table
-                    .unsqueeze(0)
-                    .and_then(|table| table.unsqueeze(2))
-                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision rope layout", e))
-            };
-            let (q_rot, k_rot) =
-                apply_rotary_f32(&q, &k, &layout(cos)?, &layout(sin)?, self.model_name)?;
-            (
-                q_rot
-                    .transpose(1, 2)
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "vision q_rot transpose", e)
-                    })?
-                    .contiguous()
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "vision q_rot contiguous", e)
-                    })?,
-                k_rot
-                    .transpose(1, 2)
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "vision k_rot transpose", e)
-                    })?
-                    .contiguous()
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "vision k_rot contiguous", e)
-                    })?,
-            )
-        } else {
-            (
-                q.transpose(1, 2)
-                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision q transpose", e))?
-                    .contiguous()
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "vision q contiguous", e)
-                    })?,
-                k.transpose(1, 2)
-                    .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k transpose", e))?
-                    .contiguous()
-                    .map_err(|e| {
-                        candle_to_ocr_inference(self.model_name, "vision k contiguous", e)
-                    })?,
-            )
-        };
-
-        // Metal's fused SDPA supports head_dim 72 and replaces the materialized
-        // `[b, heads, seq, seq]` scores and their F32 softmax with one dispatch.
-        // Keep the same full-sequence threshold for fused Metal attention.
-        if hidden_states.device().is_metal()
-            && seq <= ATTN_FULL_SEQ_THRESHOLD
+        let (q, k, v) = self.project_heads(hidden_states, rope_emb)?;
+        // Tiled Metal SDPA consumes the transposed views directly. Above the
+        // threshold the released eager path rounds scores and probabilities
+        // in the model dtype; substituting full SDPA changes those outputs.
+        if seq <= ATTN_FULL_SEQ_THRESHOLD
             && let Some(fused) =
                 crate::runtime::attention::try_fused_sdpa(&q, &k, &v, None, self.scale, false)
                     .map_err(|e| candle_to_ocr_inference(self.model_name, "vision fused sdpa", e))?
         {
-            let attn_output = fused
-                .transpose(1, 2)
-                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out transpose", e))?
-                .reshape((b, seq, embed_dim))
+            let attn_output = crate::runtime::tensor::merge_heads(&fused, (b, seq, embed_dim))
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out reshape", e))?;
-            return self
-                .out_proj
-                .forward(&attn_output)
+            return linear_forward(&self.out_proj, &attn_output)
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out_proj", e));
         }
-
+        let contiguous = |x: Tensor| {
+            crate::runtime::attention::contiguous_vision_heads(&x)
+                .map_err(|e| candle_to_ocr_inference(self.model_name, "vision contiguous heads", e))
+        };
+        let (q, k, v) = (contiguous(q)?, contiguous(k)?, contiguous(v)?);
         let kt = k
             .transpose(2, 3)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision k t23", e))?
@@ -332,14 +328,10 @@ impl VisionAttention {
                 .map_err(|e| candle_to_ocr_inference(self.model_name, "vision av concat", e))?
         };
 
-        let attn_output = attn_output
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out transpose", e))?
-            .reshape((b, seq, embed_dim))
+        let attn_output = crate::runtime::tensor::merge_heads(&attn_output, (b, seq, embed_dim))
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out reshape", e))?;
 
-        self.out_proj
-            .forward(&attn_output)
+        linear_forward(&self.out_proj, &attn_output)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision out_proj", e))
     }
 }
@@ -369,17 +361,14 @@ impl VisionMlp {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor, Error> {
-        let xs = self
-            .fc1
-            .forward(xs)
+        let xs = linear_forward(&self.fc1, xs)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc1", e))?;
         let xs = match self.act {
             candle_nn::Activation::GeluPytorchTanh => gelu_tanh(&xs),
             act => act.forward(&xs),
         }
         .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp act", e))?;
-        self.fc2
-            .forward(&xs)
+        linear_forward(&self.fc2, &xs)
             .map_err(|e| candle_to_ocr_inference(self.model_name, "vision mlp fc2", e))
     }
 }
@@ -456,7 +445,7 @@ fn project_patches(conv: &candle_nn::Conv2d, pixels: &Tensor) -> candle_core::Re
             .flatten_from(1)?
             .matmul(&conv.weight().flatten_from(1)?.t()?)?;
         match conv.bias() {
-            Some(bias) => projected.broadcast_add(bias),
+            Some(bias) => add_channel_bias(&projected, bias),
             None => Ok(projected),
         }
     } else {

@@ -33,6 +33,13 @@ use utils::token_fingerprint;
 #[command(name = "glmocr")]
 #[command(about = "GLM-OCR Recognition Example - image-to-text using Candle")]
 struct Args {
+    /// Compute dtype for inference.
+    #[arg(long, value_enum, default_value = "auto")]
+    dtype: utils::Dtype,
+    /// Decoder weight quantization (none, q8 or q4).
+    #[arg(long, default_value = "none")]
+    quantization: oar_ocr_vl::Quantization,
+
     /// Path to the GLM-OCR model directory
     #[arg(short, long)]
     model_dir: PathBuf,
@@ -84,7 +91,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Loading GLM-OCR model from: {}", args.model_dir.display());
     let load_start = Instant::now();
-    let model = GlmOcr::from_dir(&args.model_dir, device)?;
+    let model = GlmOcr::from_dir_with_runtime(
+        &args.model_dir,
+        oar_ocr_vl::RuntimeConfig::new(device)
+            .with_dtype_policy(args.dtype.into())
+            .with_quantization(args.quantization),
+    )?;
     info!(
         "Model loaded in {:.2}ms",
         load_start.elapsed().as_secs_f64() * 1000.0

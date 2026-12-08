@@ -11,12 +11,13 @@
 //! `cu_seqlens` segmentation of the reference implementation.
 
 use crate::attention::{
-    VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD, chunked_vision_attention,
-    scaled_dot_product_attention,
+    VISION_CHUNKED_ATTN_CHUNK_SIZE, VISION_CHUNKED_ATTN_SEQ_THRESHOLD,
+    scaled_dot_product_attention, vision_attention,
 };
 use crate::error::Error;
 use crate::runtime::errors::{candle_to_ocr_inference, candle_to_ocr_processing};
 use crate::runtime::layers::SwiGluMlp;
+use crate::runtime::layers::linear_forward;
 use crate::runtime::tensor::{
     VisionRotaryEmbedding, merge_grouped_positions, vision_qkv_rotary, vision_rotary_cos_sin,
 };
@@ -232,7 +233,7 @@ fn attend_segment(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tens
         .dim(2)
         .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segment dim", e))?;
     if seq_len > VISION_CHUNKED_ATTN_SEQ_THRESHOLD {
-        chunked_vision_attention(q, k, v, scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
+        vision_attention(q, k, v, scale, VISION_CHUNKED_ATTN_CHUNK_SIZE)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision chunked attention", e))
     } else {
         scaled_dot_product_attention(q, k, v, None, scale, false)
@@ -278,9 +279,7 @@ impl TeleOcrVisionAttention {
         let seq_len = hidden_states
             .dim(0)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision hidden_states dim", e))?;
-        let qkv = self
-            .qkv
-            .forward(hidden_states)
+        let qkv = linear_forward(&self.qkv, hidden_states)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision qkv", e))?;
         let qkv = qkv
             .reshape((seq_len, 3, self.num_heads, self.head_dim))
@@ -311,13 +310,10 @@ impl TeleOcrVisionAttention {
                 .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision segments cat", e))?
         };
 
-        let attn = attn
-            .transpose(1, 2)
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision attn transpose", e))?
-            .reshape((seq_len, self.num_heads * self.head_dim))
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision attn reshape", e))?;
-        self.proj
-            .forward(&attn)
+        let attn =
+            crate::runtime::tensor::merge_heads(&attn, (seq_len, self.num_heads * self.head_dim))
+                .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision merge heads", e))?;
+        linear_forward(&self.proj, &attn)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision proj", e))
     }
 }
@@ -362,18 +358,10 @@ impl TeleOcrVisionBlock {
             .forward(hidden_states)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision norm1 forward", e))?;
         let attn_out = self.attn.forward(&normed, cos, sin, segments)?;
-        let hidden_states = (hidden_states + attn_out).map_err(|e| {
-            candle_to_ocr_processing(
-                crate::error::ProcessingStage::TensorOperation,
-                "Qwen2.5-VL: vision attn residual failed",
-                e,
-            )
-        })?;
-
-        let normed = self
-            .norm2
-            .forward(&hidden_states)
-            .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "vision norm2 forward", e))?;
+        let (hidden_states, normed) =
+            crate::runtime::layers::add_rms_norm(hidden_states, &attn_out, &self.norm2).map_err(
+                |e| candle_to_ocr_inference("Qwen2.5-VL", "vision residual and norm2", e),
+            )?;
         let mlp_out = self.mlp.forward(&normed)?;
         (hidden_states + mlp_out).map_err(|e| {
             candle_to_ocr_processing(
@@ -432,9 +420,7 @@ impl TeleOcrPatchMerger {
         let x = x
             .reshape((num_patches / group, self.hidden_size))
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger reshape", e))?;
-        let x = self
-            .mlp1
-            .forward(&x)
+        let x = linear_forward(&self.mlp1, &x)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger mlp1", e))?;
         let x = x.gelu_erf().map_err(|e| {
             candle_to_ocr_processing(
@@ -443,8 +429,7 @@ impl TeleOcrPatchMerger {
                 e,
             )
         })?;
-        self.mlp2
-            .forward(&x)
+        linear_forward(&self.mlp2, &x)
             .map_err(|e| candle_to_ocr_inference("Qwen2.5-VL", "merger mlp2", e))
     }
 }

@@ -5,9 +5,11 @@
 //! convolution still goes through im2col. [`FastConv2d`] wraps a loaded
 //! [`Conv2d`] and runs depthwise convolutions as one direct op on CPU, CUDA,
 //! and macOS Metal, and 1x1 convolutions as one matmul.
-//! Other configurations, dtypes and devices use the wrapped convolution.
+//! On Metal, small regular F32 and F16 convolutions pack patches for the same GEMM.
+//! Other configurations use the wrapped convolution.
 
 use super::err::infer_err;
+use super::layers::Activation;
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::CUDA_KERNEL_MODULE;
@@ -100,7 +102,12 @@ impl FastConv2d {
 
 impl Module for FastConv2d {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        match &self.path {
+        self.forward_with_act(x, Activation::Identity)
+    }
+}
+impl FastConv2d {
+    pub(super) fn forward_with_act(&self, x: &Tensor, activation: Activation) -> Result<Tensor> {
+        let out = match &self.path {
             Path::Pointwise { weight, bias } if x.dtype() == weight.dtype() => {
                 let (batch, channels, height, width) = x.dims4()?;
                 let out = weight
@@ -110,8 +117,13 @@ impl Module for FastConv2d {
                         height * width,
                     ))?)?
                     .reshape((batch, weight.dim(0)?, height, width))?;
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if out.device().is_metal() {
+                    let channel_bias = bias.as_ref().map(Tensor::flatten_all).transpose()?;
+                    return super::metal_conv::finish(&out, channel_bias.as_ref(), 1, activation);
+                }
                 match bias {
-                    Some(bias) => out.broadcast_add(bias),
+                    Some(b) => out.broadcast_add(b),
                     None => Ok(out),
                 }
             }
@@ -121,12 +133,11 @@ impl Module for FastConv2d {
                 kernel,
                 stride,
                 padding,
-            } if x.dtype() == DType::F32
-                && weight.dtype() == DType::F32
-                && (x.device().is_cpu()
-                    || x.device().is_cuda()
+            } if x.dtype() == weight.dtype()
+                && ((x.dtype() == DType::F32 && (x.device().is_cpu() || x.device().is_cuda()))
                     || (cfg!(all(feature = "metal", target_os = "macos"))
-                        && x.device().is_metal())) =>
+                        && x.device().is_metal()
+                        && matches!(x.dtype(), DType::F32 | DType::F16))) =>
             {
                 let (batch, channels, height, width) = x.dims4()?;
                 let out = |size: usize| {
@@ -148,11 +159,26 @@ impl Module for FastConv2d {
                     padding: *padding,
                     out_h,
                     out_w,
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    activation,
                 };
-                x.contiguous()?.apply_op3_no_bwd(weight, bias, &op)
+                let out = x.contiguous()?.apply_op3_no_bwd(weight, bias, &op)?;
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if x.device().is_metal() && !matches!(activation, Activation::Gelu) {
+                    return Ok(out);
+                }
+                Ok(out)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Path::General if x.device().is_metal() => {
+                if let Some(result) = super::metal_conv::try_conv2d(&self.conv, x, activation) {
+                    return result;
+                }
+                self.conv.forward(x)
             }
             _ => self.conv.forward(x),
-        }
+        }?;
+        activation.forward(&out)
     }
 }
 
@@ -167,6 +193,8 @@ struct DepthwiseConv {
     padding: usize,
     out_h: usize,
     out_w: usize,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    activation: Activation,
 }
 
 impl DepthwiseConv {
@@ -267,8 +295,15 @@ impl CustomOp3 for DepthwiseConv {
         use crate::runtime::metal::{Grid, dispatch, load_pipeline};
 
         self.validate(x_layout, weight_layout, bias_layout)?;
-        if [x, weight, bias].iter().any(|s| s.dtype() != DType::F32) {
-            candle_core::bail!("depthwise convolution requires F32 input, weight and bias")
+        let kernel = match x.dtype() {
+            DType::F32 => "depthwise_conv2d_f32",
+            DType::F16 => "depthwise_conv2d_f16",
+            dtype => candle_core::bail!("unsupported depthwise convolution dtype {dtype:?}"),
+        };
+        if weight.dtype() != x.dtype() || bias.dtype() != x.dtype() {
+            candle_core::bail!(
+                "depthwise convolution requires matching input, weight and bias dtypes"
+            )
         }
         #[repr(C)]
         struct Params {
@@ -281,6 +316,7 @@ impl CustomOp3 for DepthwiseConv {
             kernel: u32,
             stride: u32,
             padding: u32,
+            activation: u32,
         }
         let shape = self.shape();
         let params = Params {
@@ -293,18 +329,18 @@ impl CustomOp3 for DepthwiseConv {
             kernel: self.kernel.try_into()?,
             stride: self.stride.try_into()?,
             padding: self.padding.try_into()?,
+            activation: match self.activation {
+                Activation::Relu => 1,
+                Activation::Silu => 2,
+                _ => 0,
+            },
         };
-        let pipeline = load_pipeline(
-            x.device(),
-            file!(),
-            include_str!("dw_conv2d.metal"),
-            "depthwise_conv2d_f32",
-        )?;
+        let pipeline = load_pipeline(x.device(), file!(), include_str!("dw_conv2d.metal"), kernel)?;
         dispatch(
             &pipeline,
             [(x, x_layout), (weight, weight_layout), (bias, bias_layout)],
             &params,
-            DType::F32,
+            x.dtype(),
             shape,
             Grid::Linear(params.count as usize),
         )

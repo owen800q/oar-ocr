@@ -10,20 +10,16 @@
 //! prompt assembly, and generation; the backbone only maps tensors to
 //! tensors.
 //!
-//! CUDA half-precision routing and expert evaluation stay on the device.
+//! CUDA and Metal half-precision routing and expert evaluation stay on the device.
 
 use crate::error::Error;
 use crate::runtime::attention::{RotaryEmbedding, flash_attention, scaled_dot_product_attention};
 use crate::runtime::cache::TrimmableKvCache;
 use crate::runtime::errors::candle_to_ocr_inference;
-#[cfg(feature = "cuda")]
-use crate::runtime::layers::silu_mul;
-use crate::runtime::layers::{ParallelLinear, SwiGluMlp, residual_rms_norm};
+use crate::runtime::layers::{LinearLayer, ParallelLinear, SwiGluMlp, residual_rms_norm, silu_mul};
 use crate::runtime::tensor::rope_native;
 use candle_core::{DType, IndexOp, Tensor};
-use candle_nn::{
-    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
-};
+use candle_nn::{Embedding, Module, RmsNorm, VarBuilder, embedding, rms_norm};
 use std::cell::RefCell;
 
 #[cfg(feature = "cuda")]
@@ -292,7 +288,7 @@ impl DeepSeekV2TextConfig {
 #[derive(Debug)]
 struct DeepSeekV2Attention {
     qkv: ParallelLinear<3>,
-    o_proj: Linear,
+    o_proj: LinearLayer,
     heads: usize,
     head_dim: usize,
     scaling: f64,
@@ -300,20 +296,26 @@ struct DeepSeekV2Attention {
 }
 
 impl DeepSeekV2Attention {
-    fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let head_dim = cfg.head_dim()?;
-        let qkv = ParallelLinear::load(
+        let qkv = ParallelLinear::load_quantized(
             cfg.hidden_size,
             [
                 ("q_proj", cfg.num_attention_heads * head_dim),
                 ("k_proj", cfg.num_key_value_heads * head_dim),
                 ("v_proj", cfg.num_key_value_heads * head_dim),
             ],
+            quant,
             vb.clone(),
         )?;
-        let o_proj = linear_no_bias(
+        let o_proj = LinearLayer::load_no_bias(
             cfg.num_attention_heads * head_dim,
             cfg.hidden_size,
+            quant,
             vb.pp("o_proj"),
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load o_proj", e))?;
@@ -415,8 +417,8 @@ impl DeepSeekV2Attention {
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
         let template = Tensor::zeros(
             (1, self.heads, query_len, self.head_dim),
-            self.qkv.weight().dtype(),
-            self.qkv.weight().device(),
+            self.qkv.graph_weight()?.dtype(),
+            self.qkv.graph_weight()?.device(),
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         self.kv_cache
@@ -515,7 +517,11 @@ pub(crate) struct MoeFeedForward {
 }
 
 impl MoeFeedForward {
-    fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let gate = vb
             .pp("gate")
             .get((cfg.n_routed_experts, cfg.hidden_size), "weight")
@@ -527,9 +533,10 @@ impl MoeFeedForward {
             cfg.moe_intermediate_size,
         )
         .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load MoE expert weights", e))?;
-        let shared_experts = SwiGluMlp::load(
+        let shared_experts = SwiGluMlp::load_quantized(
             cfg.hidden_size,
             cfg.moe_intermediate_size * cfg.n_shared_experts,
+            quant,
             vb.pp("shared_experts"),
         )?;
         Ok(Self {
@@ -590,6 +597,15 @@ impl MoeFeedForward {
             && self.top_k <= 16
         {
             return Ok(crate::runtime::cuda::moe::topk_softmax(
+                &logits, self.top_k,
+            )?);
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::runtime::metal::moe::supported(flat.device())
+            && self.n_experts <= 256
+            && (1..=self.n_experts.min(16)).contains(&self.top_k)
+        {
+            return Ok(crate::runtime::metal::moe::topk_softmax(
                 &logits, self.top_k,
             )?);
         }
@@ -656,7 +672,7 @@ impl MoeFeedForward {
         Ok(routed)
     }
 
-    /// Generic device-resident path: one small router-id readback groups
+    /// Indexed fallback: one small router-id readback groups
     /// (token, slot) pairs by expert, each expert runs one dense batch, and
     /// the f32 combine uses `index_add` in expert order. The reference sums
     /// unsorted router slots, so floating-point accumulation can differ.
@@ -702,24 +718,14 @@ impl MoeFeedForward {
                 .gate_up_w
                 .i((expert, ..))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert weights", e))?;
-            let gate_w = gate_up_w
-                .narrow(0, 0, self.intermediate)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE gate weight", e))?;
-            let up_w = gate_up_w
-                .narrow(0, self.intermediate, self.intermediate)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE up weight", e))?;
-            let gate = routed
-                .matmul(&gate_w.t()?)
-                .and_then(|g| candle_nn::ops::silu(&g))
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert gate", e))?;
-            let up = routed
-                .matmul(&up_w.t()?)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert up", e))?;
+            let act = self
+                .indexed_activation(&routed, &gate_up_w)
+                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert gate/up", e))?;
             let down_w = self
                 .down_w
                 .i((expert, ..))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert down weight", e))?;
-            let expert_out = (&gate * &up)?
+            let expert_out = act
                 .matmul(&down_w.t()?)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE expert down", e))?;
             let weights = weights_flat
@@ -735,6 +741,65 @@ impl MoeFeedForward {
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE combine", e))?;
         }
         Ok(combined)
+    }
+
+    fn indexed_activation(
+        &self,
+        routed: &Tensor,
+        gate_up_w: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        // Preserve the CUDA indexed fallback for dtypes outside the fused path.
+        #[cfg(feature = "cuda")]
+        if routed.device().is_cuda() {
+            let gate = gate_up_w.narrow(0, 0, self.intermediate)?;
+            let up = gate_up_w.narrow(0, self.intermediate, self.intermediate)?;
+            return candle_nn::ops::silu(&routed.matmul(&gate.t()?)?)? * routed.matmul(&up.t()?)?;
+        }
+        let packed = routed.matmul(&gate_up_w.t()?)?;
+        silu_mul(
+            &packed.narrow(1, 0, self.intermediate)?,
+            &packed.narrow(1, self.intermediate, self.intermediate)?,
+        )
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn forward_metal(
+        &self,
+        flat: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+    ) -> Result<Tensor, Error> {
+        use crate::runtime::metal::moe;
+        let (tokens, hidden) = flat.dims2()?;
+        // On M1 Pro the single-token projection is bandwidth-bound. Packing
+        // shared expert rows into GEMM tiles pays off from two tokens onward.
+        if tokens > 1
+            && hidden.is_multiple_of(32)
+            && self.intermediate.is_multiple_of(32)
+            && self.n_experts <= 256
+            && self.top_k <= 16
+        {
+            // Bound the scratch space for packed projections and expert slot lists.
+            let chunk = 2048;
+            let grouped = |x: &Tensor, ids: &Tensor, weights: &Tensor| {
+                moe::grouped(x, &self.gate_up_w, &self.down_w, ids, weights)
+            };
+            if tokens <= chunk {
+                return Ok(grouped(flat, ids, weights)?);
+            }
+            let mut out = Vec::new();
+            for start in (0..tokens).step_by(chunk) {
+                let len = chunk.min(tokens - start);
+                out.push(grouped(
+                    &flat.narrow(0, start, len)?,
+                    &ids.narrow(0, start, len)?,
+                    &weights.narrow(0, start, len)?,
+                )?);
+            }
+            return Ok(Tensor::cat(&out, 0)?);
+        }
+        let act = moe::gate_up_silu(flat, &self.gate_up_w, ids)?;
+        Ok(moe::down_weighted_sum(&act, &self.down_w, ids, weights)?)
     }
 
     #[cfg(feature = "cuda")]
@@ -794,15 +859,17 @@ impl MoeFeedForward {
             .reshape((tokens, hidden))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "MoE flatten", e))?;
         let (topk_ids, topk_weights) = self.route(&flat)?;
-        #[cfg(feature = "cuda")]
-        let routed = if flat.device().is_cuda() && matches!(flat.dtype(), DType::BF16 | DType::F16)
-        {
-            self.forward_cuda(&flat, &topk_ids, &topk_weights)?
-        } else {
-            self.forward_indexed(&flat, &topk_ids, &topk_weights)?
+        let routed = match (flat.device(), flat.dtype()) {
+            #[cfg(feature = "cuda")]
+            (candle_core::Device::Cuda(_), DType::BF16 | DType::F16) => {
+                self.forward_cuda(&flat, &topk_ids, &topk_weights)?
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            (device, DType::BF16 | DType::F16) if crate::runtime::metal::moe::supported(device) => {
+                self.forward_metal(&flat, &topk_ids, &topk_weights)?
+            }
+            _ => self.forward_indexed(&flat, &topk_ids, &topk_weights)?,
         };
-        #[cfg(not(feature = "cuda"))]
-        let routed = self.forward_indexed(&flat, &topk_ids, &topk_weights)?;
 
         let shared = self.shared_experts.forward(&flat)?;
         let combined = routed
@@ -837,16 +904,18 @@ impl FeedForward {
         cfg: &DeepSeekV2TextConfig,
         index: usize,
         vb: VarBuilder,
+        quant: crate::Quantization,
     ) -> Result<Self, Error> {
         let is_moe = cfg.n_routed_experts > 0
             && index >= cfg.first_k_dense_replace
             && index.is_multiple_of(cfg.moe_layer_freq);
         Ok(if is_moe {
-            Self::Moe(MoeFeedForward::load(cfg, vb.pp("mlp"))?)
+            Self::Moe(MoeFeedForward::load(cfg, vb.pp("mlp"), quant)?)
         } else {
-            Self::Dense(SwiGluMlp::load(
+            Self::Dense(SwiGluMlp::load_quantized(
                 cfg.hidden_size,
                 cfg.intermediate_size,
+                quant,
                 vb.pp("mlp"),
             )?)
         })
@@ -861,10 +930,15 @@ impl FeedForward {
 }
 
 impl DecoderLayer {
-    fn load(cfg: &DeepSeekV2TextConfig, index: usize, vb: VarBuilder) -> Result<Self, Error> {
+    fn load(
+        cfg: &DeepSeekV2TextConfig,
+        index: usize,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            attention: DeepSeekV2Attention::load(cfg, vb.pp("self_attn"))?,
-            mlp: FeedForward::load(cfg, index, vb.clone())?,
+            attention: DeepSeekV2Attention::load(cfg, vb.pp("self_attn"), quant)?,
+            mlp: FeedForward::load(cfg, index, vb.clone(), quant)?,
             input_layernorm: rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load input_layernorm", e))?,
             post_attention_layernorm: rms_norm(
@@ -992,6 +1066,8 @@ pub(crate) struct DeepSeekV2TextModel {
     #[cfg(feature = "cuda")]
     cuda_graphs: bool,
     #[cfg(feature = "cuda")]
+    quantization: crate::Quantization,
+    #[cfg(feature = "cuda")]
     decode_graph: GraphSlot<DecoderCudaGraph<CudaGraphInputs>>,
     #[cfg(feature = "cuda")]
     verification_graph: GraphSlot<VerificationGraph>,
@@ -1009,7 +1085,7 @@ impl DeepSeekV2TextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled;
+            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -1018,7 +1094,11 @@ impl DeepSeekV2TextModel {
         let _ = enabled;
     }
 
-    pub(crate) fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub(crate) fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load token embeddings", e))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -1027,6 +1107,7 @@ impl DeepSeekV2TextModel {
                 cfg,
                 index,
                 vb.pp(format!("layers.{index}")),
+                quant,
             )?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
@@ -1037,7 +1118,9 @@ impl DeepSeekV2TextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: true,
+            cuda_graphs: quant == crate::Quantization::None,
+            #[cfg(feature = "cuda")]
+            quantization: quant,
             #[cfg(feature = "cuda")]
             decode_graph: GraphSlot::default(),
             #[cfg(feature = "cuda")]
@@ -1092,7 +1175,11 @@ impl DeepSeekV2TextModel {
     }
 
     /// Logits of the single last position, for step-wise greedy decoding.
-    fn project_logits(&self, hidden_states: &Tensor, lm_head: &Linear) -> Result<Tensor, Error> {
+    fn project_logits(
+        &self,
+        hidden_states: &Tensor,
+        lm_head: &impl Module,
+    ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
             .and_then(|logits| logits.i((0, 0, ..)))
@@ -1103,7 +1190,7 @@ impl DeepSeekV2TextModel {
     fn project_all_logits(
         &self,
         hidden_states: &Tensor,
-        lm_head: &Linear,
+        lm_head: &impl Module,
     ) -> Result<Tensor, Error> {
         lm_head
             .forward(hidden_states)
@@ -1118,7 +1205,7 @@ impl DeepSeekV2TextModel {
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         attention_mask: Option<&Tensor>,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Tensor, Error> {
         #[cfg(feature = "cuda")]
         if attention_mask.is_none() {
@@ -1140,7 +1227,7 @@ impl DeepSeekV2TextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(Tensor, Tensor), Error> {
         #[cfg(feature = "cuda")]
         {
@@ -1167,7 +1254,7 @@ impl DeepSeekV2TextModel {
         &self,
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(Tensor, Tensor), Error> {
         #[cfg(feature = "cuda")]
         let query_len = inputs_embeds
@@ -1215,7 +1302,7 @@ impl DeepSeekV2TextModel {
         &self,
         prompt_len: usize,
         max_new_tokens: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         #[cfg(feature = "cuda")]
         if !self.cuda_graphs {
@@ -1262,7 +1349,7 @@ impl DeepSeekV2TextModel {
         prompt_len: usize,
         max_new_tokens: usize,
         query_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<Option<usize>, Error> {
         if query_len == 0 || !self.cuda_graphs {
             self.invalidate_cuda_graph();
@@ -1314,8 +1401,11 @@ impl DeepSeekV2TextModel {
     pub(crate) fn capture_ar_cuda_graph_with_capacity(
         &self,
         cache_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
+        if !self.cuda_graphs {
+            return Ok(());
+        }
         self.capture_cuda_graph(cache_len, lm_head)
     }
 
@@ -1343,7 +1433,7 @@ impl DeepSeekV2TextModel {
         &self,
         query_len: usize,
         cache_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
         body: fn(&Self, &CudaGraphInputs) -> Result<Vec<Tensor>, Error>,
     ) -> Result<Option<DecoderCudaGraph<CudaGraphInputs>>, Error> {
         let embeddings = self.embed_tokens.embeddings();
@@ -1366,7 +1456,7 @@ impl DeepSeekV2TextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.clone(),
+            lm_head.graph_linear()?.clone(),
             device,
         )?;
         let graph = capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len)?;
@@ -1375,7 +1465,7 @@ impl DeepSeekV2TextModel {
     }
 
     #[cfg(feature = "cuda")]
-    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &Linear) -> Result<(), Error> {
+    fn capture_cuda_graph(&self, cache_len: usize, lm_head: &LinearLayer) -> Result<(), Error> {
         if self.decode_graph.is_some() {
             return Ok(());
         }
@@ -1407,7 +1497,7 @@ impl DeepSeekV2TextModel {
         &self,
         cache_len: usize,
         query_len: usize,
-        lm_head: &Linear,
+        lm_head: &LinearLayer,
     ) -> Result<(), Error> {
         if let Some(graph) =
             self.capture_graph(query_len, cache_len, lm_head, Self::verification_graph_body)?
@@ -1556,10 +1646,14 @@ impl DeepSeekV2TextModel {
 pub(crate) struct DeepSeekV2MtpBlock(DecoderLayer);
 
 impl DeepSeekV2MtpBlock {
-    pub(crate) fn load(cfg: &DeepSeekV2TextConfig, vb: VarBuilder) -> Result<Self, Error> {
+    pub(crate) fn load(
+        cfg: &DeepSeekV2TextConfig,
+        vb: VarBuilder,
+        quant: crate::Quantization,
+    ) -> Result<Self, Error> {
         let mut dense_cfg = cfg.clone();
         dense_cfg.n_routed_experts = 0;
-        Ok(Self(DecoderLayer::load(&dense_cfg, 0, vb)?))
+        Ok(Self(DecoderLayer::load(&dense_cfg, 0, vb, quant)?))
     }
 
     pub(crate) fn forward(
@@ -1612,11 +1706,137 @@ impl DeepSeekV2MtpBlock {
     }
 }
 
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn cpu_indexed_experts_match_separate_gate_and_up_projections() -> Result<(), Error> {
+        let dev = &Device::Cpu;
+        let (e, h, i, k) = (3, 8, 5, 2);
+        let values = |shape: &[usize], seed| {
+            let data = (0..shape.iter().product())
+                .map(|n| (((n * 7 + seed) % 29) as f32 - 14.) / 32.)
+                .collect();
+            Tensor::from_vec(data, shape, dev)
+        };
+        let moe = MoeFeedForward {
+            gate_f32_t: values(&[h, e], 1usize)?,
+            gate_up_w: values(&[e, 2 * i, h], 3)?,
+            down_w: values(&[e, h, i], 11)?,
+            shared_experts: SwiGluMlp::load(h, i, VarBuilder::zeros(DType::F32, dev))?,
+            top_k: k,
+            n_experts: e,
+            intermediate: i,
+        };
+        let x = values(&[4, h], 5)?;
+        let (ids, weights) = moe.route(&x)?;
+        let routed = moe.forward_indexed(&x, &ids, &weights)?.to_vec2::<f32>()?;
+        let ids = ids.to_vec2::<u32>()?;
+        let weights = weights.to_vec2::<f32>()?;
+        for (t, row) in routed.iter().enumerate() {
+            let x = x.narrow(0, t, 1)?;
+            let mut sum = vec![0.; h];
+            for (&id, &weight) in ids[t].iter().zip(&weights[t]) {
+                let gu = moe.gate_up_w.get(id as usize)?;
+                let gate = x.matmul(&gu.narrow(0, 0, i)?.t()?)?.silu()?;
+                let up = x.matmul(&gu.narrow(0, i, i)?.t()?)?;
+                let y = (gate * up)?
+                    .matmul(&moe.down_w.get(id as usize)?.t()?)?
+                    .get(0)?
+                    .to_vec1::<f32>()?;
+                for (v, y) in sum.iter_mut().zip(y) {
+                    *v += weight * y;
+                }
+            }
+            assert!(row.iter().zip(sum).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod metal_tests {
     use super::*;
     use candle_core::{Device, Storage};
     use std::collections::HashMap;
+
+    #[test]
+    fn metal_routed_and_shared_moe_match_indexed() -> Result<(), Error> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let (h, i, e, k) = (64, 32, 7, 3);
+        for dtype in [DType::F16, DType::BF16] {
+            let values = |shape: &[usize], seed: u32, scale: f32| -> candle_core::Result<Tensor> {
+                let mut state = seed;
+                let values = (0..shape.iter().product())
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((state >> 8) as f32 / 8388608. - 1.) * scale
+                    })
+                    .collect();
+                Tensor::from_vec(values, shape, &dev)?.to_dtype(dtype)
+            };
+            let mut shared = HashMap::new();
+            for (seed, name, shape) in [
+                (1, "gate_proj", [i, h]),
+                (2, "up_proj", [i, h]),
+                (3, "down_proj", [h, i]),
+            ] {
+                shared.insert(format!("{name}.weight"), values(&shape, seed, 0.2)?);
+            }
+            let moe = MoeFeedForward {
+                gate_f32_t: values(&[h, e], 9, 0.5)?.to_dtype(DType::F32)?,
+                gate_up_w: values(&[e, 2 * i, h], 17, 0.2)?,
+                down_w: values(&[e, h, i], 71, 0.2)?,
+                shared_experts: SwiGluMlp::load(
+                    h,
+                    i,
+                    VarBuilder::from_tensors(shared, dtype, &dev),
+                )?,
+                top_k: k,
+                n_experts: e,
+                intermediate: i,
+            };
+            for t in [1, 2, 37, 2051] {
+                let x = values(&[t + 1, h], 23, 0.8)?.narrow(0, 1, t)?;
+                let (ids, weights) = moe.route(&x)?;
+                let reference = moe.forward_indexed(&x, &ids, &weights)?.to_dtype(dtype)?;
+                let close = |actual: Tensor, expected: &Tensor| -> candle_core::Result<()> {
+                    assert_eq!(actual.shape(), expected.shape());
+                    assert_eq!(actual.dtype(), expected.dtype());
+                    let tol = if dtype == DType::BF16 { 0.008 } else { 0.001 };
+                    let delta = (actual.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    assert!(delta <= tol, "{dtype:?}, {t} tokens: max error {delta}");
+                    Ok(())
+                };
+                close(moe.forward_metal(&x, &ids, &weights)?, &reference)?;
+                let combined = (&reference + moe.shared_experts.forward(&x)?)?;
+                close(moe.forward(&x.unsqueeze(0)?)?.squeeze(0)?, &combined)?;
+                if t == 37 {
+                    // All rows use the same experts, leaving empty lists and an
+                    // uneven final tile for the active experts.
+                    let ids = Tensor::from_vec([6u32, 2, 3].repeat(t), (t, k), &dev)?;
+                    close(
+                        crate::runtime::metal::moe::grouped(
+                            &x,
+                            &moe.gate_up_w,
+                            &moe.down_w,
+                            &ids,
+                            &weights,
+                        )?,
+                        &moe.forward_indexed(&x, &ids, &weights)?.to_dtype(dtype)?,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn metal_expert_stacks_match_cpu_without_allocation_padding() -> candle_core::Result<()> {

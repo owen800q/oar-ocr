@@ -10,6 +10,7 @@ use crate::backbones::siglip_navit::{SiglipNavitProjector, SiglipNavitVision};
 use crate::error::Error;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::CudaGraphDrainGuard;
+use crate::runtime::layers::LinearLayer;
 pub use crate::runtime::trace::GenerationTrace;
 use crate::runtime::trace::top3;
 use crate::utils::candle_to_ocr_inference;
@@ -18,6 +19,19 @@ use candle_nn::Module;
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+// Four-bit QKV can repeat table headers in the explicitly requested Metal F16 mode.
+// Auto can independently fall back to F16 if its BF16 device probe fails.
+fn qkv_quantization(runtime: &crate::RuntimeConfig) -> crate::Quantization {
+    if runtime.quantization == crate::Quantization::Q4
+        && runtime.dtype == crate::DTypePolicy::Fixed(DType::F16)
+        && runtime.device.is_metal()
+    {
+        crate::Quantization::Q8
+    } else {
+        runtime.quantization
+    }
+}
 
 fn greedy_batch_tokens(logits: &Tensor, finished: &[bool]) -> candle_core::Result<Vec<u32>> {
     // Keep Candle's existing argmax semantics, including backend-specific
@@ -81,7 +95,7 @@ pub struct PaddleOcrVl {
     image_cfg: PaddleOcrVlImageProcessorConfig,
     tokenizer: Tokenizer,
     llm: Ernie4_5Model,
-    lm_head: candle_nn::Linear,
+    lm_head: LinearLayer,
     vision: SiglipNavitVision,
     projector: SiglipNavitProjector,
     eos_token_id: u32,
@@ -111,7 +125,8 @@ impl PaddleOcrVl {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
-        let (device, dtype) = runtime.resolve();
+        let qkv_quant = qkv_quantization(&runtime);
+        let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = PaddleOcrVlConfig::from_path(model_dir.join("config.json"))?;
         let image_cfg =
@@ -144,7 +159,7 @@ impl PaddleOcrVl {
                 .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load safetensors", e))?
         };
 
-        let llm = Ernie4_5Model::load(&cfg, vb.pp("model"))?;
+        let llm = Ernie4_5Model::load(&cfg, vb.pp("model"), quant, qkv_quant)?;
         let encode = |prompt: &str| {
             tokenizer
                 .encode(prompt, false)
@@ -174,6 +189,7 @@ impl PaddleOcrVl {
 
         let lm_head = candle_nn::linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))
             .map_err(|e| candle_to_ocr_inference("PaddleOCR-VL", "load lm_head", e))?;
+        let lm_head = LinearLayer::for_lm_head(lm_head, quant)?;
 
         let vision_cfg = cfg.vision_config.siglip_navit();
         let vision = SiglipNavitVision::load(&vision_cfg, vb.pp("visual").pp("vision_model"))?;
@@ -644,6 +660,25 @@ impl PreparedPrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn only_explicit_metal_half_protects_four_bit_qkv() {
+        use crate::{Quantization, RuntimeConfig};
+        let Ok(device) = Device::new_metal(0) else {
+            return;
+        };
+        let metal = RuntimeConfig::new(device).with_quantization(Quantization::Q4);
+        assert_eq!(qkv_quantization(&metal), Quantization::Q4);
+        assert_eq!(
+            qkv_quantization(&metal.with_dtype(DType::F16)),
+            Quantization::Q8
+        );
+        let cpu = RuntimeConfig::new(Device::Cpu)
+            .with_dtype(DType::F16)
+            .with_quantization(Quantization::Q4);
+        assert_eq!(qkv_quantization(&cpu), Quantization::Q4);
+    }
 
     #[cfg(feature = "cuda")]
     #[test]

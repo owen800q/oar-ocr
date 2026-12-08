@@ -1,4 +1,4 @@
-//! Fused half-precision transformer operations for Metal inference.
+//! Fused tensor operations for Metal inference.
 
 use super::{Grid, dispatch, load_pipeline};
 use candle_core::backend::BackendStorage;
@@ -7,7 +7,11 @@ use candle_core::{
 };
 use candle_metal_kernels::metal::ComputePipeline;
 
-const SOURCE: &str = include_str!("fused.metal");
+mod vision;
+pub(crate) use vision::{try_merge_heads, try_pack_qkv};
+
+const SOURCE_KEY: &str = file!();
+const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("fused.metal"));
 
 fn half_pipeline(
     input: &MetalStorage,
@@ -19,18 +23,109 @@ fn half_pipeline(
         DType::F16 => f16,
         dtype => candle_core::bail!("expected a half-precision Metal input, got {dtype:?}"),
     };
-    load_pipeline(input.device(), file!(), SOURCE, name)
+    load_pipeline(input.device(), SOURCE_KEY, SOURCE, name)
 }
 
 fn is_metal_half(x: &Tensor) -> bool {
     x.device().is_metal() && matches!(x.dtype(), DType::F16 | DType::BF16)
 }
 
-pub(crate) struct GeluTanhMetal;
+struct ChannelBias {
+    kernel: &'static str,
+    params: [u32; 4],
+}
 
-impl CustomOp1 for GeluTanhMetal {
+impl CustomOp2 for ChannelBias {
     fn name(&self) -> &'static str {
-        "metal-gelu-tanh"
+        "metal-channel-bias"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("channel bias requires Metal")
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        layout: &Layout,
+        bias: &MetalStorage,
+        bias_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let pipe = load_pipeline(x.device(), SOURCE_KEY, SOURCE, self.kernel)?;
+        dispatch(
+            &pipe,
+            [(x, layout), (bias, bias_layout)],
+            &self.params,
+            x.dtype(),
+            layout.shape().clone(),
+            Grid::Linear(layout.shape().elem_count()),
+        )
+    }
+}
+
+pub(crate) fn try_channel_bias(x: &Tensor, bias: &Tensor, axis: usize) -> Option<Result<Tensor>> {
+    try_channel_bias_activation(x, bias, axis, BiasActivation::Identity)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum BiasActivation {
+    Identity,
+    Relu,
+    Silu,
+}
+
+pub(crate) fn try_channel_bias_activation(
+    x: &Tensor,
+    bias: &Tensor,
+    axis: usize,
+    act: BiasActivation,
+) -> Option<Result<Tensor>> {
+    let (&width, trailing) = x.dims().get(axis..)?.split_first()?;
+    if !x.device().is_metal()
+        || !x.is_contiguous()
+        || !bias.is_contiguous()
+        || bias.dims() != [width]
+        || bias.dtype() != x.dtype()
+    {
+        return None;
+    }
+    let kernel = match x.dtype() {
+        DType::F32 if act != BiasActivation::Identity => "nchw_bias_activation_f32",
+        DType::F16 if act != BiasActivation::Identity => "nchw_bias_activation_f16",
+        _ if act != BiasActivation::Identity => return None,
+        DType::BF16 => "vision_add_bias_bf16",
+        DType::F16 => "vision_add_bias_f16",
+        DType::F32 => "vision_add_bias_f32",
+        _ => return None,
+    };
+    let inner = trailing.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+    let params = [
+        x.elem_count().try_into().ok()?,
+        width.try_into().ok()?,
+        inner.try_into().ok()?,
+        act as u32,
+    ];
+    Some(x.apply_op2_no_bwd(bias, &ChannelBias { kernel, params }))
+}
+
+pub(crate) enum GeluMetal {
+    Tanh,
+    Quick,
+}
+
+impl CustomOp1 for GeluMetal {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Tanh => "metal-gelu-tanh",
+            Self::Quick => "metal-quick-gelu",
+        }
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
@@ -43,7 +138,11 @@ impl CustomOp1 for GeluTanhMetal {
         }
         let shape = layout.shape();
         let count = u32::try_from(shape.elem_count())?;
-        let pipeline = half_pipeline(x, "gelu_tanh_bf16", "gelu_tanh_f16")?;
+        let (bf16, f16) = match self {
+            Self::Tanh => ("gelu_tanh_bf16", "gelu_tanh_f16"),
+            Self::Quick => ("quick_gelu_bf16", "quick_gelu_f16"),
+        };
+        let pipeline = half_pipeline(x, bf16, f16)?;
         dispatch(
             &pipeline,
             [(x, layout)],
@@ -219,56 +318,111 @@ const MAX_LEADING_DIMS: usize = 4;
 
 #[derive(Default)]
 #[repr(C)]
-struct FusedRotaryF32Metal {
+struct RotaryParams {
     count: u32,
+    head_dim: u32,
     half_dim: u32,
     leading: u32,
+    channel_stride: [u32; 3],
     dims: [u32; MAX_LEADING_DIMS],
+    x_stride: [u32; MAX_LEADING_DIMS],
     cos_stride: [u32; MAX_LEADING_DIMS],
     sin_stride: [u32; MAX_LEADING_DIMS],
 }
 
+struct Rotary {
+    kernel: &'static str,
+    params: RotaryParams,
+}
+
 pub(crate) fn try_rotary_f32(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Option<Result<Tensor>> {
+    try_rotary(x, cos, sin, false, false)
+}
+
+pub(crate) fn try_rotary_native(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    partial: bool,
+) -> Option<Result<Tensor>> {
+    try_rotary(x, cos, sin, true, partial)
+}
+
+fn try_rotary(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    native: bool,
+    partial: bool,
+) -> Option<Result<Tensor>> {
     let (&head_dim, leading) = x.dims().split_last()?;
+    let &width = cos.dims().last()?;
     if !x.device().is_metal()
-        || !matches!(x.dtype(), DType::BF16 | DType::F16 | DType::F32)
-        || !x.is_contiguous()
-        || !head_dim.is_multiple_of(2)
         || leading.len() > MAX_LEADING_DIMS
+        || (!native && !x.is_contiguous())
+        || width > head_dim
+        || (!partial && width != head_dim)
+        || !width.is_multiple_of(2)
         || [cos, sin].iter().any(|t| {
-            t.dtype() != DType::F32 || !t.is_contiguous() || t.dims().last() != Some(&head_dim)
+            t.dtype() != if native { x.dtype() } else { DType::F32 }
+                || !x.device().same_device(t.device())
+                || t.dims().last() != Some(&width)
+                || (!native && t.stride().last() != Some(&1))
         })
     {
         return None;
     }
-    let cos_layout = cos.layout().broadcast_as(x.shape()).ok()?;
-    let sin_layout = sin.layout().broadcast_as(x.shape()).ok()?;
-    let mut op = FusedRotaryF32Metal {
-        count: (x.elem_count() / 2).try_into().ok()?,
-        half_dim: (head_dim / 2).try_into().ok()?,
+    let kernel = match (native, x.dtype()) {
+        (true, DType::BF16) => "rotary_native_bf16",
+        (true, DType::F16) => "rotary_native_f16",
+        (true, DType::F32) => "rotary_native_f32",
+        (false, DType::BF16) => "rotary_f32_bf16",
+        (false, DType::F16) => "rotary_f32_f16",
+        (false, DType::F32) => "rotary_f32_f32",
+        _ => return None,
+    };
+    let mut rotated_shape = x.dims().to_vec();
+    *rotated_shape.last_mut()? = width;
+    let shape = Shape::from(rotated_shape);
+    let cos_layout = cos.layout().broadcast_as(&shape).ok()?;
+    let sin_layout = sin.layout().broadcast_as(&shape).ok()?;
+    // An empty rotary prefix is an identity. Its empty table views can start
+    // at the end of storage and cannot be bound to a nonempty Metal dispatch.
+    if width == 0 {
+        return Some(Ok(x.clone()));
+    }
+    let rows = leading.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
+    let mut params = RotaryParams {
+        count: rows.checked_mul(head_dim - width / 2)?.try_into().ok()?,
+        head_dim: head_dim.try_into().ok()?,
+        half_dim: (width / 2).try_into().ok()?,
+        channel_stride: [
+            (*x.stride().last()?).try_into().ok()?,
+            (*cos.stride().last()?).try_into().ok()?,
+            (*sin.stride().last()?).try_into().ok()?,
+        ],
         ..Default::default()
     };
-    // Singleton input axes have only one coordinate and need no division on GPU.
     for (axis, &dim) in leading
         .iter()
         .enumerate()
         .rev()
         .filter(|&(_, &dim)| dim > 1)
     {
-        let i = op.leading as usize;
-        op.dims[i] = dim.try_into().ok()?;
-        op.cos_stride[i] = cos_layout.stride()[axis].try_into().ok()?;
-        op.sin_stride[i] = sin_layout.stride()[axis].try_into().ok()?;
-        op.leading += 1;
+        let i = params.leading as usize;
+        params.dims[i] = dim.try_into().ok()?;
+        params.x_stride[i] = x.stride()[axis].try_into().ok()?;
+        params.cos_stride[i] = cos_layout.stride()[axis].try_into().ok()?;
+        params.sin_stride[i] = sin_layout.stride()[axis].try_into().ok()?;
+        params.leading += 1;
     }
-    Some(x.apply_op3_no_bwd(cos, sin, &op))
+    Some(x.apply_op3_no_bwd(cos, sin, &Rotary { kernel, params }))
 }
 
-impl CustomOp3 for FusedRotaryF32Metal {
+impl CustomOp3 for Rotary {
     fn name(&self) -> &'static str {
-        "metal-rotary-f32"
+        self.kernel
     }
-
     fn cpu_fwd(
         &self,
         _: &CpuStorage,
@@ -278,30 +432,25 @@ impl CustomOp3 for FusedRotaryF32Metal {
         _: &CpuStorage,
         _: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("{} requires Metal", self.name())
+        candle_core::bail!("{} requires Metal", self.kernel)
     }
-
     fn metal_fwd(
         &self,
         x: &MetalStorage,
-        x_layout: &Layout,
+        xl: &Layout,
         cos: &MetalStorage,
-        cos_layout: &Layout,
+        cl: &Layout,
         sin: &MetalStorage,
-        sin_layout: &Layout,
+        sl: &Layout,
     ) -> Result<(MetalStorage, Shape)> {
-        let pipeline = if x.dtype() == DType::F32 {
-            load_pipeline(x.device(), file!(), SOURCE, "rotary_f32_f32")?
-        } else {
-            half_pipeline(x, "rotary_f32_bf16", "rotary_f32_f16")?
-        };
+        let pipeline = load_pipeline(x.device(), SOURCE_KEY, SOURCE, self.kernel)?;
         dispatch(
             &pipeline,
-            [(x, x_layout), (cos, cos_layout), (sin, sin_layout)],
-            self,
+            [(x, xl), (cos, cl), (sin, sl)],
+            &self.params,
             x.dtype(),
-            x_layout.shape().clone(),
-            Grid::Linear(self.count as usize),
+            xl.shape().clone(),
+            Grid::Linear(self.params.count as usize),
         )
     }
 }
@@ -338,6 +487,72 @@ mod tests {
                 "element {i}: {a} vs {b} (tolerance {tolerance}, {:?})",
                 actual.dtype()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_channel_bias_matches_eager_over_spatial_grids() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            for shape in [[2, 40, 40, 17], [1, 64, 64, 3], [1, 1, 1, 1]] {
+                let x = fixture(&shape, dtype, &device, |i| {
+                    ((i * 131) % 401) as f32 / 53. - 3.
+                })?;
+                let b = fixture(shape[3], dtype, &device, |i| (i as f32 - 8.) / 17.)?;
+                let actual = layers::add_channel_bias(&x, &b)?;
+                assert_close(&actual, &x.broadcast_add(&b)?, 0.)?;
+                let cpu = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+                assert_close(
+                    &actual,
+                    &cpu(&x)?.broadcast_add(&cpu(&b)?)?.to_dtype(dtype)?,
+                    0.,
+                )?;
+            }
+        }
+        device.synchronize()
+    }
+
+    #[test]
+    fn metal_nchw_bias_preserves_channel_and_batch_order() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let bias = fixture(5, DType::F32, &dev, |i| i as f32 / 7.)?;
+        for shape in [[2, 5, 7, 11], [0, 5, 7, 11], [2, 5, 0, 11]] {
+            let x = fixture(&shape, DType::F32, &dev, |i| (i % 29) as f32 / 11.)?;
+            let actual = try_channel_bias(&x, &bias, 1).unwrap()?;
+            assert_eq!(actual.dims(), shape);
+            if actual.elem_count() > 0 {
+                let expected = x
+                    .to_device(&Device::Cpu)?
+                    .broadcast_add(&bias.to_device(&Device::Cpu)?.reshape((1, 5, 1, 1))?)?;
+                assert_close(&actual, &expected, 0.)?;
+            }
+        }
+        dev.synchronize()
+    }
+
+    #[test]
+    fn metal_half_channel_bias_activation_matches_f32() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let x = fixture((2, 5, 7, 11), DType::F16, &device, |i| {
+            (i % 29) as f32 / 9. - 1.5
+        })?;
+        let bias = fixture(5, DType::F16, &device, |i| i as f32 / 7. - 0.5)?;
+        let cpu = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+        let sum = cpu(&x)?.broadcast_add(&cpu(&bias)?.reshape((1, 5, 1, 1))?)?;
+        for (activation, expected) in [
+            (BiasActivation::Identity, sum.clone()),
+            (BiasActivation::Relu, sum.relu()?),
+            (BiasActivation::Silu, candle_nn::ops::silu(&sum)?),
+        ] {
+            let actual = try_channel_bias_activation(&x, &bias, 1, activation).unwrap()?;
+            assert_close(&actual, &expected.to_dtype(DType::F16)?, 1e-3)?;
         }
         Ok(())
     }

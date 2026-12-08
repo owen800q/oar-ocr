@@ -186,6 +186,44 @@ pub(crate) enum Source {
     Huggingface,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Quantization {
+    #[default]
+    None,
+    Q8,
+    Q4,
+}
+
+impl From<Quantization> for oar_ocr_vl::Quantization {
+    fn from(value: Quantization) -> Self {
+        match value {
+            Quantization::None => Self::None,
+            Quantization::Q8 => Self::Q8,
+            Quantization::Q4 => Self::Q4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum Dtype {
+    Auto,
+    Bf16,
+    F16,
+    F32,
+}
+
+impl From<Dtype> for oar_ocr_vl::DTypePolicy {
+    fn from(value: Dtype) -> Self {
+        use oar_ocr_vl::DType;
+        match value {
+            Dtype::Auto => Self::Auto,
+            Dtype::Bf16 => Self::Fixed(DType::BF16),
+            Dtype::F16 => Self::Fixed(DType::F16),
+            Dtype::F32 => Self::Fixed(DType::F32),
+        }
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct Parse {
     /// Hugging Face model ID (default: PaddlePaddle/PaddleOCR-VL-1.8). See --list-models
@@ -200,11 +238,17 @@ pub(crate) struct Parse {
     /// Override the model's default download source.
     #[arg(long, value_enum)]
     pub(crate) source: Option<Source>,
+    /// Compute dtype for the parser and its layout detector.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub(crate) dtype: Dtype,
+    /// Decoder weight quantization
+    #[arg(long, value_enum, default_value = "none")]
+    pub(crate) quantization: Quantization,
     /// Maximum generated tokens per page or region
     #[arg(long, value_parser = positive)]
     pub(crate) max_tokens: Option<usize>,
     /// Print supported model IDs without loading models
-    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "max_tokens"])]
+    #[arg(long, conflicts_with_all = ["model", "images", "model_dir", "layout_dir", "max_tokens", "quantization", "dtype"])]
     pub(crate) list_models: bool,
     #[arg(long, value_enum, default_value = "markdown")]
     pub(crate) format: PageFormat,
@@ -274,6 +318,56 @@ pub(crate) fn split_devices(devices: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_compute_dtype() {
+        use oar_ocr_vl::{DType, DTypePolicy};
+        for (name, expected) in [
+            (None, DTypePolicy::Auto),
+            (Some("auto"), DTypePolicy::Auto),
+            (Some("bf16"), DTypePolicy::Fixed(DType::BF16)),
+            (Some("f16"), DTypePolicy::Fixed(DType::F16)),
+            (Some("f32"), DTypePolicy::Fixed(DType::F32)),
+        ] {
+            let mut args = vec!["oar", "parse", "page.png", "--quantization", "q8"];
+            if let Some(name) = name {
+                args.extend(["--dtype", name]);
+            }
+            let Command::Parse(parse) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected parse");
+            };
+            assert_eq!(DTypePolicy::from(parse.dtype), expected);
+            assert_eq!(
+                oar_ocr_vl::Quantization::from(parse.quantization),
+                oar_ocr_vl::Quantization::Q8
+            );
+        }
+        assert!(Cli::try_parse_from(["oar", "parse", "page.png", "--dtype", "u8"]).is_err());
+        assert!(Cli::try_parse_from(["oar", "parse", "--list-models", "--dtype", "auto"]).is_err());
+    }
+
+    #[test]
+    fn parse_quantization_is_opt_in() {
+        use oar_ocr_vl::Quantization;
+        for (args, expected) in [
+            (vec![], Quantization::None),
+            (vec!["--quantization", "none"], Quantization::None),
+            (vec!["--quantization", "q8"], Quantization::Q8),
+            (vec!["--quantization", "q4"], Quantization::Q4),
+        ] {
+            let cli =
+                Cli::try_parse_from(["oar", "parse", "page.png"].into_iter().chain(args)).unwrap();
+            let Command::Parse(parse) = cli.command else {
+                panic!("expected parse")
+            };
+            assert_eq!(Quantization::from(parse.quantization), expected);
+        }
+        assert!(Cli::try_parse_from(["oar", "parse", "page.png", "--quantization", "q3"]).is_err());
+        assert!(
+            Cli::try_parse_from(["oar", "parse", "--list-models", "--quantization", "none"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn parsing_commands_accept_doclang() {
