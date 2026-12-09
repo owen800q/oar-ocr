@@ -1,5 +1,7 @@
 //! Group-32 decoder weights. Quantized bytes and half-precision metadata live in separate Metal buffers.
 use super::{Grid, dispatch, load_pipeline};
+pub(crate) mod swiglu;
+
 use crate::Quantization;
 use crate::runtime::layers::{add_channel_bias, projection_shape};
 use candle_core::backend::BackendStorage;
@@ -8,11 +10,12 @@ use candle_core::{
 };
 use candle_metal_kernels::metal::ComputePipeline;
 use candle_nn::{Linear, Module};
-use objc2_metal::{MTLComputePipelineState, MTLSize};
+use objc2_metal::{MTLComputePipelineState, MTLResourceOptions, MTLSize};
 
 const SOURCE: &str = concat!(include_str!("half.metal"), include_str!("quantized.metal"));
 const GROUP: usize = 32;
 const GEMV_MAX_ROWS: usize = 8;
+const GEMM_MAX_ROWS: usize = 128;
 const OUTPUT_ROWS: usize = 4;
 const SIMD_GROUPS: usize = 4;
 
@@ -90,11 +93,20 @@ fn metal(storage: &Storage) -> Result<&MetalStorage> {
         _ => candle_core::bail!("expected Metal linear storage"),
     }
 }
+
+pub(super) fn quantize_pipeline(
+    device: &MetalDevice,
+    format: Quantization,
+    dtype: DType,
+) -> Result<ComputePipeline> {
+    pipeline(device, format, dtype, Op::Quantize)
+}
+
 fn tensor(storage: MetalStorage, shape: Shape) -> Tensor {
     Tensor::from_storage(Storage::Metal(storage), shape, BackpropOp::none(), false)
 }
 
-fn contiguous(x: &Tensor) -> Result<Tensor> {
+pub(super) fn contiguous(x: &Tensor) -> Result<Tensor> {
     if x.is_contiguous() {
         return Ok(x.clone());
     }
@@ -140,9 +152,16 @@ impl MetalQuantizedLinear {
         } else {
             (DType::U8, Shape::from((n, k)), Shape::from((n, k / GROUP)))
         };
-        let alloc = |shape: &Shape, dtype| -> Result<MetalStorage> {
+        let alloc = |shape: &Shape, dtype: DType| -> Result<MetalStorage> {
+            // These buffers live with the model. Reusing an oversized compute
+            // temporary here pins its entire allocation for the model lifetime.
+            let bytes = shape.elem_count() * dtype.size_in_bytes();
+            let buffer = device
+                .metal_device()
+                .new_buffer(bytes.max(1), MTLResourceOptions::StorageModePrivate)
+                .map_err(candle_core::metal_backend::MetalError::from)?;
             Ok(MetalStorage::new(
-                device.new_buffer(shape.elem_count(), dtype, "quantized linear weight")?,
+                buffer.into(),
                 device.clone(),
                 shape.elem_count(),
                 dtype,
@@ -151,7 +170,7 @@ impl MetalQuantizedLinear {
         let q = alloc(&qshape, qtype)?;
         let m = alloc(&mshape, DType::F16)?;
         if groups > 0 {
-            let pipe = pipeline(&device, format, weight.dtype(), Op::Quantize)?;
+            let pipe = quantize_pipeline(&device, format, weight.dtype())?;
             if pipe.as_ref().threadExecutionWidth() != GROUP {
                 candle_core::bail!("weight quantization requires 32-lane SIMD groups")
             }
@@ -187,12 +206,10 @@ impl MetalQuantizedLinear {
             n,
             format,
         };
-        // A checkpoint upload and a packed QKV/gate temporary can otherwise
-        // remain resident until the first token readback. Bound load-time
-        // memory to the current projection, including its GPU source buffers.
+        let bytes = weight.elem_count() * weight.dtype().size_in_bytes();
         drop(weight);
         drop(linear);
-        device.flush_and_wait_current()?;
+        super::checkpoint::stage_bytes(&device, bytes)?;
         Ok(layer)
     }
 
@@ -250,14 +267,18 @@ impl MetalQuantizedLinear {
         Ok((pipe.max_total_threads_per_threadgroup() >= 128).then_some((pipe, channels)))
     }
 
-    fn gemv(&self, x: &Tensor, shape: Shape, rows: usize, bias: Option<&Tensor>) -> Result<Tensor> {
+    fn wide_gemv(&self) -> bool {
         // Longer reductions amortize each metadata load. Q4 also benefits
         // when a large output matrix streams from unified memory.
-        let wide = match self.format {
+        match self.format {
             Quantization::Q8 => self.k >= 4096,
             Quantization::Q4 => self.k >= 2048 || self.n >= 16384,
             Quantization::None => unreachable!(),
-        };
+        }
+    }
+
+    fn gemv(&self, x: &Tensor, shape: Shape, rows: usize, bias: Option<&Tensor>) -> Result<Tensor> {
+        let wide = self.wide_gemv();
         // A speculative sequence uses the same accumulation (including Q4
         // scale/offset rounding) as a single autoregressive row.
         let sequence = matches!(x.dims(), [1, 2..=8, _]);
@@ -286,6 +307,88 @@ impl MetalQuantizedLinear {
         if simds == 0 || pipe.as_ref().threadExecutionWidth() != GROUP {
             candle_core::bail!("quantized GEMV requires 32-lane SIMD groups")
         }
+        let grid = Grid::Threadgroups {
+            width: self.n.div_ceil(simds * channels),
+            height: 1,
+            threads: simds * GROUP,
+        };
+        self.project(x, shape, rows, bias, &pipe, grid)
+    }
+
+    fn gemm(
+        &self,
+        x: &Tensor,
+        shape: &Shape,
+        rows: usize,
+        bias: Option<&Tensor>,
+    ) -> Result<Option<Tensor>> {
+        if !super::supports_apple7(x.device()) {
+            return Ok(None);
+        }
+        static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let source = SOURCE.get_or_init(|| {
+            [
+                candle_metal_kernels::source::MLX_GEMM,
+                include_str!("unpack.metal"),
+                include_str!("quantized_gemm.metal"),
+            ]
+            .join("\n")
+        });
+        // Short prompts leave most of a 64-row tile idle.
+        let short = rows <= 32;
+        let (bm, bn, threads) = if short { (16, 32, 64) } else { (64, 64, 128) };
+        // MLX uses signed int offsets within a tile, even though our tile bases are size_t.
+        if self.k.max(self.n) > i32::MAX as usize / bm {
+            return Ok(None);
+        }
+        macro_rules! kernel {
+            ($prefix:literal) => {
+                if short {
+                    concat!($prefix, "_16")
+                } else {
+                    concat!($prefix, "_64")
+                }
+            };
+        }
+        let name = match (self.format, x.dtype()) {
+            (Quantization::Q8, DType::F16) => kernel!("q8_mm_f16"),
+            (Quantization::Q8, DType::BF16) => kernel!("q8_mm_bf16"),
+            (Quantization::Q8, DType::F32) => kernel!("q8_mm_f32"),
+            (Quantization::Q4, DType::F16) => kernel!("q4_mm_f16"),
+            (Quantization::Q4, DType::BF16) => kernel!("q4_mm_bf16"),
+            (Quantization::Q4, DType::F32) => kernel!("q4_mm_f32"),
+            _ => return Ok(None),
+        };
+        let dev = x.device().as_metal_device()?;
+        let pipeline = match load_pipeline(dev, concat!(file!(), "/gemm"), source, name) {
+            Ok(pipe) => pipe,
+            // Some Metal compilers omit bfloat matrix support.
+            Err(_) if x.dtype() == DType::BF16 => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if pipeline.as_ref().threadExecutionWidth() != GROUP
+            || pipeline.max_total_threads_per_threadgroup() < threads
+        {
+            return Ok(None);
+        }
+        let grid = Grid::Threadgroups {
+            width: self.n.div_ceil(bn),
+            height: rows.div_ceil(bm),
+            threads,
+        };
+        self.project(x, shape.clone(), rows, bias, &pipeline, grid)
+            .map(Some)
+    }
+
+    fn project(
+        &self,
+        x: &Tensor,
+        shape: Shape,
+        rows: usize,
+        bias: Option<&Tensor>,
+        pipe: &ComputePipeline,
+        grid: Grid,
+    ) -> Result<Tensor> {
         let params = [
             u32::try_from(self.k)?,
             u32::try_from(self.n)?,
@@ -297,7 +400,7 @@ impl MetalQuantizedLinear {
         let (ms, ml) = self.metadata.storage_and_layout();
         let (bs, bl) = bias.unwrap_or(x).storage_and_layout();
         let (out, shape) = dispatch(
-            &pipe,
+            pipe,
             [
                 (metal(&xs)?, xl),
                 (metal(&qs)?, ql),
@@ -307,11 +410,7 @@ impl MetalQuantizedLinear {
             &params,
             x.dtype(),
             shape,
-            Grid::Threadgroups {
-                width: self.n.div_ceil(simds * channels),
-                height: 1,
-                threads: simds * GROUP,
-            },
+            grid,
         )?;
         Ok(tensor(out, shape))
     }
@@ -337,6 +436,13 @@ impl Module for MetalQuantizedLinear {
             .transpose()?;
         if rows <= GEMV_MAX_ROWS {
             return self.gemv(&x, shape, rows, bias.as_ref());
+        }
+        // Short recognition crops amortize materializing an entire weight matrix poorly.
+        // Large full-page prefills reach higher throughput with Candle's matmul.
+        if rows <= GEMM_MAX_ROWS
+            && let Some(out) = self.gemm(&x, &shape, rows, bias.as_ref())?
+        {
+            return Ok(out);
         }
         let weight = self.dequantize(x.dtype())?;
         let product = x
@@ -561,6 +667,75 @@ mod tests {
             }
         }
         device.synchronize()
+    }
+
+    #[test]
+    fn tiled_prefill_matches_materialized_weights_and_bias() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        if !super::super::supports_apple7(&device) {
+            return Ok(());
+        }
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let fixture = |len, step| {
+                let values = (0..=len)
+                    .map(|i| ((i * step % 113) as f32 - 56.) / 131.)
+                    .collect::<Vec<_>>();
+                Tensor::from_vec(values, len + 1, &device)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, len)
+            };
+            for (k, n, lengths) in [
+                (
+                    96,
+                    71,
+                    &[9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65][..],
+                ),
+                (1024, 64, &[16, 64, 127, 128, 129, 256, 257][..]),
+            ] {
+                let max_rows = *lengths.last().unwrap();
+                let w = fixture(n * k, 23usize)?.reshape((n, k))?;
+                let bias = fixture(n, 17)?;
+                let x = fixture(max_rows * k, 31)?.reshape((max_rows, k))?;
+                for format in [Quantization::Q8, Quantization::Q4] {
+                    for with_bias in [false, true] {
+                        let bias = with_bias.then(|| bias.clone());
+                        let layer = MetalQuantizedLinear::new(
+                            Linear::new(w.clone(), bias.clone()),
+                            format,
+                        )?;
+                        let wt = layer.dequantize(dtype)?.t()?;
+                        for &m in lengths {
+                            let input = x.narrow(0, 0, m)?;
+                            let dense = input.matmul(&wt)?;
+                            let expected = match &bias {
+                                Some(b) => add_channel_bias(&dense, b)?,
+                                None => dense,
+                            };
+                            let input = input.unsqueeze(0)?;
+                            let actual = layer.forward(&input)?;
+                            assert_eq!(actual.dims(), [1, m, n]);
+                            let expected = super::super::float_bits(&expected)?;
+                            assert_eq!(
+                                super::super::float_bits(&actual)?,
+                                expected,
+                                "{dtype:?} {format} k={k} n={n} rows={m} bias={with_bias}",
+                            );
+                            if m > GEMM_MAX_ROWS {
+                                match layer.gemm(&input, actual.shape(), m, bias.as_ref())? {
+                                    Some(tiled) => {
+                                        assert_eq!(super::super::float_bits(&tiled)?, expected);
+                                    }
+                                    None => assert_eq!(dtype, DType::BF16),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
