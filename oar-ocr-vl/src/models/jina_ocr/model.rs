@@ -38,7 +38,7 @@ use crate::runtime::sampling::{
     argmax_token, device_greedy_rows, select_greedy_token_masked, top3,
 };
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Module, VarBuilder, linear_no_bias};
+use candle_nn::{Module, linear_no_bias};
 use image::RgbImage;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -171,11 +171,8 @@ impl JinaOcr {
         let eos_token_ids = vec![cfg.text.eos_token_id, tokenizer_eos];
 
         let weight_files = collect_safetensors(model_dir, MODEL_NAME)?;
-        // SAFETY: The model files must remain unchanged while their mmap is in use.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&weight_files, dtype, &device)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?
-        };
+        let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
         let (sam_cfg, clip_cfg) = cfg.vision_configs()?;
         let vision = DeepEncoder::load(&sam_cfg, &clip_cfg, cfg.text.hidden_size, vb.pp("model"))?;
         let text = DeepSeekV2TextModel::load(&cfg.text, vb.pp("model"), quant)?;
