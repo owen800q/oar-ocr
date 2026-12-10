@@ -6,9 +6,10 @@ use crate::error::Error;
 use crate::runtime::attention::CausalMaskCache;
 #[cfg(feature = "cuda")]
 use crate::runtime::cuda::{ArgmaxFirstBf16, ArgmaxFirstF32};
+use crate::runtime::layers::{LinearLayer, SwiGluMlp, residual_rms_norm};
 use crate::utils::{candle_to_ocr_inference, candle_to_ocr_processing};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
-use candle_nn::{Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
+use candle_nn::{Module, RmsNorm, VarBuilder, rms_norm};
 use image::RgbImage;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -105,27 +106,25 @@ pub struct HpdRuntimeStats {
 
 #[derive(Debug)]
 struct MtpHead {
-    fc: Linear,
+    fc: LinearLayer,
     pre_fc_norm_hidden: RmsNorm,
     pre_fc_norm_embedding: RmsNorm,
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    mlp: SwiGluMlp,
     norm: RmsNorm,
 }
 
 impl MtpHead {
-    fn load(cfg: &crate::backbones::sdar::SdarConfig, vb: VarBuilder) -> Result<Self, Error> {
-        let load_linear = |input, output, vb, name| {
-            linear_no_bias(input, output, vb)
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, name, e))
-        };
+    fn load(
+        cfg: &crate::backbones::sdar::SdarConfig,
+        quant: crate::Quantization,
+        vb: VarBuilder,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            fc: load_linear(
+            fc: LinearLayer::load_no_bias(
                 cfg.hidden_size * 2,
                 cfg.hidden_size,
+                quant,
                 vb.pp("fc"),
-                "load P-MTP fusion",
             )?,
             pre_fc_norm_hidden: rms_norm(
                 cfg.hidden_size,
@@ -139,23 +138,11 @@ impl MtpHead {
                 vb.pp("pre_fc_norm_embedding"),
             )
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load P-MTP embedding norm", e))?,
-            gate_proj: load_linear(
+            mlp: SwiGluMlp::load_quantized(
                 cfg.hidden_size,
                 cfg.intermediate_size,
-                vb.pp("layers.0.mlp.gate_proj"),
-                "load P-MTP gate",
-            )?,
-            up_proj: load_linear(
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                vb.pp("layers.0.mlp.up_proj"),
-                "load P-MTP up projection",
-            )?,
-            down_proj: load_linear(
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                vb.pp("layers.0.mlp.down_proj"),
-                "load P-MTP down projection",
+                quant,
+                vb.pp("layers.0.mlp"),
             )?,
             norm: rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load P-MTP norm", e))?,
@@ -174,27 +161,8 @@ impl MtpHead {
         let fused = Tensor::cat(&[&hidden, &embedding], D::Minus1)
             .and_then(|x| self.fc.forward(&x))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "P-MTP fusion", e))?;
-        let gate = self
-            .gate_proj
-            .forward(&fused)
-            .and_then(|x| candle_nn::ops::silu(&x))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "P-MTP gate", e))?;
-        let up = self
-            .up_proj
-            .forward(&fused)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "P-MTP up projection", e))?;
-        let mlp = (gate * up)
-            .and_then(|x| self.down_proj.forward(&x))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "P-MTP MLP", e))?;
-        self.norm
-            .forward(&(fused + mlp).map_err(|e| {
-                candle_to_ocr_processing(
-                    crate::error::ProcessingStage::TensorOperation,
-                    "HPD P-MTP residual",
-                    e,
-                )
-            })?)
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "P-MTP final norm", e))
+        let mlp = self.mlp.forward(&fused)?;
+        Ok(residual_rms_norm(&fused, &mlp, &self.norm)?.1)
     }
 }
 
@@ -272,7 +240,7 @@ impl HpdParsing {
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
         let vision = HpdVisionModel::load(&cfg, vb.clone())?;
         let text = SdarModel::load(&cfg.llm_config, vb.pp("language_model"), dtype, quant)?;
-        let mtp = MtpHead::load(&cfg.llm_config, vb.pp("language_model.mtp"))?;
+        let mtp = MtpHead::load(&cfg.llm_config, quant, vb.pp("language_model.mtp"))?;
         let mut stop_token_ids = vec![im_end, cfg.eos_token_id];
         stop_token_ids.sort_unstable();
         stop_token_ids.dedup();
@@ -484,7 +452,7 @@ impl HpdParsing {
     ) -> Result<BranchState, Error> {
         let hidden = self.lm_forward(first_embeddings, &mut cache)?;
         let producer_hidden = last_hidden(&hidden)?;
-        let pending_token = select_last_greedy(&self.text.lm_logits(&hidden)?)?;
+        let pending_token = self.last_tokens(&producer_hidden)?[0];
         let mut tokens = Vec::new();
         tokens
             .try_reserve_exact(max_new_tokens)
@@ -503,6 +471,32 @@ impl HpdParsing {
         })
     }
 
+    fn verify_tokens(&self, hidden: &Tensor) -> Result<Vec<Vec<u32>>, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ids) = self.text.greedy_ids(hidden)? {
+            return Ok(ids.reshape((hidden.dim(0)?, hidden.dim(1)?))?.to_vec2()?);
+        }
+        greedy_batch_rows(&self.text.lm_logits(hidden)?)
+    }
+
+    fn last_tokens(&self, hidden: &Tensor) -> Result<Vec<u32>, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ids) = self.text.greedy_ids(hidden)? {
+            let (batch, seq, _) = hidden.dims3()?;
+            return Ok(ids
+                .reshape((batch, seq))?
+                .narrow(1, seq - 1, 1)?
+                .flatten_all()?
+                .to_vec1()?);
+        }
+        let logits = self.text.lm_logits(hidden)?;
+        if hidden.dim(0)? == 1 {
+            Ok(vec![select_last_greedy(&logits)?])
+        } else {
+            greedy_batch_last(&logits)
+        }
+    }
+
     fn run_scheduler(
         &self,
         parent: BranchState,
@@ -518,6 +512,15 @@ impl HpdParsing {
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create child token", e))?;
         let child_embedding = self.text.embed(&child_ids)?;
 
+        // The compact verification projections and shared-prefix matmuls
+        // match the half-precision, grouped-query Apple GPU AR kernels.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let compact_metal = crate::runtime::metal::supports_apple7(&self.device)
+            && matches!(self.dtype, DType::F16 | DType::BF16)
+            && self.cfg.llm_config.num_attention_heads > self.cfg.llm_config.num_key_value_heads;
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        let compact_metal = false;
+
         while !active.is_empty() || !waiting.is_empty() {
             while active.len() < generation.max_active_branches {
                 let Some(branch) = waiting.pop_front() else {
@@ -527,7 +530,15 @@ impl HpdParsing {
             }
             stats.scheduler_rounds += 1;
             stats.peak_active_branches = stats.peak_active_branches.max(active.len());
-            let events = if generation.use_mtp {
+            // Metal batched GEMV has a different reduction order from sequence GEMV.
+            // After admitting a child, preserve the ordinary AR batch geometry.
+            let speculate = generation.use_mtp
+                && (!self.device.is_metal()
+                    || (compact_metal
+                        && active.len() <= 8
+                        && waiting.is_empty()
+                        && generation.num_speculative_tokens <= 7));
+            let events = if speculate {
                 self.advance_mtp_batch(&mut active, generation, &mut stats, &mut masks)?
             } else {
                 self.advance_greedy_batch(&mut active, &mut masks)?
@@ -630,7 +641,7 @@ impl HpdParsing {
             .text
             .forward_causal_batch(&embeddings, &positions, &mut caches, masks)?;
         drop(caches);
-        let next = greedy_batch_last(&self.text.lm_logits(&hidden)?)?;
+        let next = self.last_tokens(&hidden)?;
         let mut events = Vec::new();
         for (index, branch) in branches.iter_mut().enumerate() {
             branch.producer_hidden = hidden
@@ -666,6 +677,16 @@ impl HpdParsing {
                     .saturating_sub(1);
                 k.min(output_room).min(context_room)
             });
+        // Compact quantized GEMV selects different reductions at different
+        // batch widths. Verify a branch using exactly the ordinary AR width.
+        let k = if self.device.is_metal() && batch > 1 {
+            if k < batch - 1 {
+                return self.advance_greedy_batch(branches, masks);
+            }
+            batch - 1
+        } else {
+            k
+        };
         let hidden_rows = branches
             .iter()
             .map(|b| &b.producer_hidden)
@@ -679,7 +700,7 @@ impl HpdParsing {
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch P-MTP input", e))?;
             let embedding = self.text.embed(&ids)?;
             draft_hidden = self.mtp.step(&draft_hidden, &embedding)?;
-            previous = greedy_batch_last(&self.text.lm_logits(&draft_hidden)?)?;
+            previous = self.last_tokens(&draft_hidden)?;
             for (row, &token) in previous.iter().enumerate() {
                 drafts[row].push(token);
             }
@@ -710,13 +731,40 @@ impl HpdParsing {
             .text
             .forward_causal_batch(&embeddings, &positions, &mut caches, masks)?;
         drop(caches);
-        let targets = greedy_batch_rows(&self.text.lm_logits(&hidden)?)?;
-        let mut events = Vec::new();
-        for index in 0..batch {
-            let mut matched = 0;
-            while matched < k && drafts[index][matched] == targets[index][matched] {
-                matched += 1;
+        let targets = if self.device.is_metal() && batch > 1 && k > 0 {
+            let mut rows = Vec::with_capacity(batch);
+            for i in 0..batch {
+                // Match the AR output head's (batch, 1, hidden) geometry.
+                rows.push(self.last_tokens(&hidden.get(i)?.unsqueeze(1)?)?);
             }
+            rows
+        } else {
+            self.verify_tokens(&hidden)?
+        };
+        let mut accepted = drafts
+            .iter()
+            .zip(&targets)
+            .map(|(draft, target)| draft.iter().zip(target).take_while(|(a, b)| a == b).count())
+            .collect::<Vec<_>>();
+        if self.device.is_metal() {
+            // A fork or EOS changes the next AR batch. All active branches
+            // advance together only up to that boundary or the first rejection.
+            let mut common = accepted.iter().copied().min().unwrap_or(0);
+            for (branch, target) in branches.iter().zip(&targets) {
+                if let Some(end) = std::iter::once(&branch.pending_token)
+                    .chain(&target[..common])
+                    .position(|token| {
+                        self.stop_token_ids.contains(token)
+                            || branch.allow_fork && *token == self.fork_token_id
+                    })
+                {
+                    common = end;
+                }
+            }
+            accepted.fill(common);
+        }
+        let mut events = Vec::new();
+        for (index, matched) in accepted.into_iter().enumerate() {
             stats.mtp_accepted_tokens += matched;
             let branch = &mut branches[index];
             branch.cache.trim_to(starts[index] + 1 + matched)?;

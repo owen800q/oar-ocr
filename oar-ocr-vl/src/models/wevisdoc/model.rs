@@ -43,6 +43,8 @@ pub const DEFAULT_MAX_NEW_TOKENS: usize = 8_192;
 
 /// End-to-end WeVisDoc page parser backed by Qwen3-VL.
 pub struct WeVisDoc {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    ngram_speculation: bool,
     device: Device,
     dtype: DType,
     cfg: WeVisDocConfig,
@@ -57,6 +59,12 @@ pub struct WeVisDoc {
     // any CUDA error stashed while freeing graph-referenced buffers is drained.
     #[cfg(feature = "cuda")]
     _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard,
+}
+
+struct PageVision {
+    grid: (usize, usize, usize),
+    merged: Tensor,
+    taps: Vec<Tensor>,
 }
 
 struct TextCacheGuard<'a>(&'a Qwen3VlTextModel);
@@ -83,6 +91,7 @@ impl WeVisDoc {
         model_dir: impl AsRef<Path>,
         runtime: crate::RuntimeConfig,
     ) -> Result<Self, Error> {
+        let kv_quant = runtime.kv_cache_quantization;
         let (device, dtype, quant) = runtime.resolve_all();
         let model_dir = model_dir.as_ref();
         let cfg = WeVisDocConfig::from_path(model_dir.join("config.json"))?;
@@ -105,8 +114,9 @@ impl WeVisDoc {
         let weight_files = collect_safetensors(model_dir, MODEL_NAME)?;
         let vb = crate::runtime::checkpoint::load_safetensors(&weight_files, dtype, &device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "load safetensors", e))?;
-        let text =
+        let mut text =
             Qwen3VlTextModel::load(&cfg.text_config, vb.pp("model").pp("language_model"), quant)?;
+        text.configure_kv_quantization(kv_quant);
         let vision = Qwen3VlVisionModel::load(&cfg.vision_config, vb.pp("model").pp("visual"))?;
         // The output projection reuses the token embeddings when tied
         // (WeVisDoc-2B) and otherwise loads the checkpoint's lm_head
@@ -142,6 +152,8 @@ impl WeVisDoc {
         #[cfg(feature = "cuda")]
         let _drain_guard = crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device);
         Ok(Self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ngram_speculation: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
             cfg,
@@ -203,21 +215,49 @@ impl WeVisDoc {
         max_new_tokens: usize,
         loop_guard: LoopGuard,
     ) -> crate::error::BatchResult<Vec<u32>> {
+        if self.device.is_metal() && images.len() > 1 && max_new_tokens > 0 {
+            let mut results = Vec::with_capacity(images.len());
+            // Limit pixel uploads as well as encoder intermediates. Page text
+            // still uses its independent KV cache, with no padded batch mask.
+            let merge = self.cfg.vision_config.spatial_merge_size;
+            let mut remaining = images;
+            while !remaining.is_empty() {
+                let mut budget = crate::backbones::vision_batch::QWEN3_PATCH_BUDGET;
+                let count = remaining
+                    .iter()
+                    .take(4)
+                    .map_while(|image| {
+                        let tokens = plan_num_image_tokens(image, &self.image_cfg).ok()?;
+                        budget =
+                            budget.checked_sub(tokens.checked_mul(merge)?.checked_mul(merge)?)?;
+                        Some(())
+                    })
+                    .count();
+                // Oversize and invalid pages go through the ordinary single-page path.
+                let (group, rest) = remaining.split_at(count.max(1));
+                remaining = rest;
+                if group.len() > 1
+                    && let Ok(features) = self.encode_pages(group)
+                {
+                    results.extend(group.iter().zip(features).map(|(image, visual)| {
+                        self.generate_with_vision(image, max_new_tokens, loop_guard, Some(visual))
+                            .map(|(ids, _)| ids)
+                    }));
+                } else {
+                    results.extend(group.iter().map(|image| {
+                        self.generate_one(image, max_new_tokens, loop_guard)
+                            .map(|(ids, _)| ids)
+                    }));
+                }
+            }
+            return Ok(results);
+        }
         // Without the per-row flash path, batched prefill would have to
         // materialize a quadratic (B,1,S,S) mask — pages near the token
         // limit already need gigabytes for it. Running the pages through
         // the single-page decoder instead keeps every row bit-identical to
         // the reference single-page decoding at single-page memory cost.
-        if !row_flash_attention_available(&self.device, self.dtype) {
-            return Ok(images
-                .iter()
-                .map(|image| {
-                    self.generate_one(image, max_new_tokens, loop_guard)
-                        .map(|(tokens, _)| tokens)
-                })
-                .collect());
-        }
-        if images.len() <= 1 {
+        if images.len() <= 1 || !row_flash_attention_available(&self.device, self.dtype) {
             return Ok(images
                 .iter()
                 .map(|image| {
@@ -230,6 +270,50 @@ impl WeVisDoc {
             .map(|results| results.into_iter().map(Ok).collect())
     }
 
+    fn encode_pages(&self, images: &[RgbImage]) -> Result<Vec<PageVision>, Error> {
+        let inputs = images
+            .iter()
+            .map(|image| {
+                preprocess_image(
+                    image,
+                    &self.image_cfg,
+                    &self.cfg.vision_config,
+                    &self.device,
+                    self.dtype,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let grids = inputs
+            .iter()
+            .map(|image| image.grid_thw)
+            .collect::<Vec<_>>();
+        let pixels = Tensor::cat(
+            &inputs
+                .iter()
+                .map(|image| &image.pixel_values)
+                .collect::<Vec<_>>(),
+            0,
+        )?;
+        let (merged, taps) = self.vision.forward(&pixels, &grids)?;
+        let mut offset = 0;
+        inputs
+            .into_iter()
+            .map(|image| {
+                let len = image.num_image_tokens;
+                let visual = PageVision {
+                    grid: image.grid_thw,
+                    merged: merged.narrow(0, offset, len)?,
+                    taps: taps
+                        .iter()
+                        .map(|tap| tap.narrow(0, offset, len))
+                        .collect::<candle_core::Result<Vec<_>>>()?,
+                };
+                offset += len;
+                Ok(visual)
+            })
+            .collect()
+    }
+
     /// Generate one page's tokens plus whether decoding stopped on an EOS
     /// token. `false` means the token budget ran out first — the official
     /// `wevisdoc/local.py` treats that as a truncation error.
@@ -238,6 +322,16 @@ impl WeVisDoc {
         image: &RgbImage,
         max_new_tokens: usize,
         loop_guard: LoopGuard,
+    ) -> Result<(Vec<u32>, bool), Error> {
+        self.generate_with_vision(image, max_new_tokens, loop_guard, None)
+    }
+
+    fn generate_with_vision(
+        &self,
+        image: &RgbImage,
+        max_new_tokens: usize,
+        loop_guard: LoopGuard,
+        visual: Option<PageVision>,
     ) -> Result<(Vec<u32>, bool), Error> {
         self.text.clear_cache();
         let _cache_guard = TextCacheGuard(&self.text);
@@ -279,17 +373,27 @@ impl WeVisDoc {
                 .release_incompatible_fixed_storage(None, expected_bucket)?;
         }
 
-        let image_inputs = preprocess_image(
-            image,
-            &self.image_cfg,
-            &self.cfg.vision_config,
-            &self.device,
-            self.dtype,
-        )?;
-        let (inputs_embeds, deepstack) = self.prepare_inputs(&input_ids, &image_inputs)?;
+        let (grid, inputs_embeds, deepstack) = match visual {
+            Some(features) => {
+                let (embeds, deep) =
+                    self.merge_inputs(&input_ids, features.merged, features.taps)?;
+                (features.grid, embeds, deep)
+            }
+            None => {
+                let image_inputs = preprocess_image(
+                    image,
+                    &self.image_cfg,
+                    &self.cfg.vision_config,
+                    &self.device,
+                    self.dtype,
+                )?;
+                let (embeds, deep) = self.prepare_inputs(&input_ids, &image_inputs)?;
+                (image_inputs.grid_thw, embeds, deep)
+            }
+        };
         let (position_ids, rope_delta) = build_position_ids(
             &input_ids,
-            image_inputs.grid_thw,
+            grid,
             self.cfg.vision_config.spatial_merge_size,
             self.cfg.vision_start_token_id,
             self.image_token_id,
@@ -308,7 +412,27 @@ impl WeVisDoc {
         let last_hidden = hidden
             .i((0, prompt_len - 1, ..))
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select prompt hidden", e))?;
-        let mut logits = self.logits_from_hidden(&last_hidden)?;
+        let mut token = crate::runtime::sampling::greedy_from_hidden(
+            &self.lm_head,
+            &last_hidden.unsqueeze(0)?,
+            None,
+            MODEL_NAME,
+        )?;
+        let emit = |ids: &mut Vec<u32>, token| {
+            use std::ops::ControlFlow;
+            if self.stop_token_ids.contains(&token) {
+                return ControlFlow::Break(true);
+            }
+            ids.push(token);
+            match loop_guard_action(loop_guard, ids, max_new_tokens) {
+                Some(LoopAction::TrimStop { period, repeats }) => {
+                    ids.truncate(ids.len() - (repeats - 1) * period);
+                    ControlFlow::Break(false)
+                }
+                Some(LoopAction::Stop) => ControlFlow::Break(false),
+                None => ControlFlow::Continue(()),
+            }
+        };
         let mut generated = Vec::new();
         generated
             .try_reserve_exact(max_new_tokens)
@@ -317,25 +441,35 @@ impl WeVisDoc {
             })?;
 
         for step in 0..max_new_tokens {
-            let token = select_greedy_token(&logits)?;
-            if self.stop_token_ids.contains(&token) {
-                return Ok((generated, true));
-            }
-            generated.push(token);
-            // A greedy loop never reaches EOS; cutting the repeated cycles
-            // (one is kept) both bounds the output and saves the rest of
-            // the token budget. Region crops only — see
-            // `generate_tokens_with_loop_guard`.
-            match loop_guard_action(loop_guard, &generated, max_new_tokens) {
-                Some(LoopAction::TrimStop { period, repeats }) => {
-                    generated.truncate(generated.len() - (repeats - 1) * period);
-                    return Ok((generated, false));
-                }
-                Some(LoopAction::Stop) => return Ok((generated, false)),
-                None => {}
+            if let std::ops::ControlFlow::Break(eos) = emit(&mut generated, token) {
+                return Ok((generated, eos));
             }
             if step + 1 == max_new_tokens {
                 break;
+            }
+
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.ngram_speculation && crate::runtime::ngram_spec::ready(&generated) {
+                use crate::runtime::ngram_spec;
+                return ngram_spec::resume(
+                    generated,
+                    max_new_tokens,
+                    prompt_len,
+                    |block, offset| {
+                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                        let embeds = self.text.embed(&tokens)?;
+                        let pos = text_position_ids(
+                            (prompt_len + offset) as i64 + rope_delta,
+                            block.len(),
+                            MODEL_NAME,
+                            &self.device,
+                        )?;
+                        let hidden = self.text.forward(&embeds, &pos, None, None, None)?;
+                        ngram_spec::greedy_rows(&self.lm_head, &hidden)
+                    },
+                    |len| self.text.trim_kv_cache(len),
+                    emit,
+                );
             }
 
             let token_ids = Tensor::from_vec(vec![token], (1, 1), &self.device).map_err(|e| {
@@ -348,12 +482,25 @@ impl WeVisDoc {
             let token_embed = self.text.embed(&token_ids)?;
             let position = prompt_len as i64 + step as i64 + rope_delta;
             let position_ids = text_position_ids(position, 1, MODEL_NAME, &self.device)?;
-            logits = self.text.forward_decode_logits(
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.device.is_metal() {
+                let hidden = self
+                    .text
+                    .forward(&token_embed, &position_ids, None, None, None)?;
+                token = crate::runtime::sampling::greedy_from_hidden(
+                    &self.lm_head,
+                    &hidden,
+                    None,
+                    MODEL_NAME,
+                )?;
+                continue;
+            }
+            token = select_greedy_token(&self.text.forward_decode_logits(
                 &token_embed,
                 &position_ids,
                 None,
                 &self.lm_head,
-            )?;
+            )?)?;
         }
         Ok((generated, false))
     }
@@ -552,14 +699,14 @@ impl WeVisDoc {
             .i((.., max_seq_len - 1, ..))
             .and_then(|h| h.contiguous())
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select last hidden", e))?;
-        let mut logits = self
-            .lm_head
-            .forward(&last_hidden)
-            .and_then(|l| l.squeeze(1))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch lm_head", e))?;
-        // Per-row greedy pick on the device: only the chosen token ids
-        // cross back to the host each step, never the vocab-wide logits.
-        let mut tokens = argmax_rows(&logits)?;
+        let predict = |hidden: &Tensor| -> Result<Vec<u32>, Error> {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(ids) = self.lm_head.try_metal_greedy_argmax(hidden, 1.)? {
+                return Ok(ids.to_vec1()?);
+            }
+            argmax_rows(&self.lm_head.forward(hidden)?.squeeze(1)?)
+        };
+        let mut tokens = predict(&last_hidden)?;
 
         let mut generated: Vec<Vec<u32>> = vec![Vec::new(); batch_size];
         let mut finished = vec![false; batch_size];
@@ -628,29 +775,26 @@ impl WeVisDoc {
                 create_generation_mask_if_needed(&pad_lens, kv_len, self.dtype, &self.device)
                     .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode mask", e))?;
             #[cfg(feature = "cuda")]
-            let next_logits = self.text.forward_decode_logits_batch(
-                &embeds,
-                &pos,
-                crate::runtime::decoder_graph::BatchDecodeRows {
-                    row_starts: &row_starts,
-                    pad_lens: &pad_starts,
-                },
-                kv_len,
-                gen_mask.as_ref(),
-                &self.lm_head,
-            )?;
+            {
+                tokens = argmax_rows(&self.text.forward_decode_logits_batch(
+                    &embeds,
+                    &pos,
+                    crate::runtime::decoder_graph::BatchDecodeRows {
+                        row_starts: &row_starts,
+                        pad_lens: &pad_starts,
+                    },
+                    kv_len,
+                    gen_mask.as_ref(),
+                    &self.lm_head,
+                )?)?;
+            }
             #[cfg(not(feature = "cuda"))]
-            let next_logits = {
+            {
                 let hidden = self
                     .text
                     .forward(&embeds, &pos, None, gen_mask.as_ref(), None)?;
-                self.lm_head
-                    .forward(&hidden)
-                    .and_then(|l| l.squeeze(1))
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "batch decode lm_head", e))?
-            };
-            logits = next_logits;
-            tokens = argmax_rows(&logits)?;
+                tokens = predict(&hidden)?;
+            }
             for (row, position) in positions.iter_mut().enumerate() {
                 if !finished[row] {
                     *position += 1;
@@ -667,13 +811,22 @@ impl WeVisDoc {
         input_ids: &[u32],
         image_inputs: &WeVisDocImageInputs,
     ) -> Result<(Tensor, DeepstackVisualEmbeds), Error> {
+        let (image_embeds, deepstack_features) = self
+            .vision
+            .forward(&image_inputs.pixel_values, &[image_inputs.grid_thw])?;
+        self.merge_inputs(input_ids, image_embeds, deepstack_features)
+    }
+
+    fn merge_inputs(
+        &self,
+        input_ids: &[u32],
+        image_embeds: Tensor,
+        deepstack_features: Vec<Tensor>,
+    ) -> Result<(Tensor, DeepstackVisualEmbeds), Error> {
         let seq_len = input_ids.len();
         let token_ids = Tensor::from_vec(input_ids.to_vec(), (1, seq_len), &self.device)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create prompt token ids", e))?;
         let embeds = self.text.embed(&token_ids)?;
-        let (image_embeds, deepstack_features) = self
-            .vision
-            .forward(&image_inputs.pixel_values, &[image_inputs.grid_thw])?;
         let image_embeds = image_embeds
             .to_dtype(self.dtype)
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "cast image embeddings", e))?;
@@ -730,17 +883,6 @@ impl WeVisDoc {
             embeds: deepstack_features,
         };
         Ok((inputs_embeds, deepstack))
-    }
-
-    fn logits_from_hidden(&self, hidden: &Tensor) -> Result<Tensor, Error> {
-        self.lm_head
-            .forward(
-                &hidden
-                    .unsqueeze(0)
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "LM head input", e))?,
-            )
-            .and_then(|logits| logits.squeeze(0))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "language model head", e))
     }
 
     /// Decode generated token ids.
