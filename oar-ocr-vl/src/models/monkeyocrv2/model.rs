@@ -54,6 +54,8 @@ impl MonkeyOcrV2Task {
 pub struct MonkeyOcrV2 {
     #[cfg(feature = "cuda")]
     ar_graph: Option<std::sync::Mutex<crate::runtime::decoder_graph::slots::SyncSlotGraph>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    speculate: bool,
     device: Device,
     dtype: DType,
     cfg: MonkeyOcrV2Config,
@@ -130,6 +132,8 @@ impl MonkeyOcrV2 {
             _drain_guard: crate::runtime::decoder_graph::CudaGraphDrainGuard::new(&device),
             dewarp,
             dewarp_dir: model_dir.to_path_buf(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            speculate: crate::runtime::ngram_spec::supported(&device, dtype, quant),
             device,
             dtype,
             cfg,
@@ -303,16 +307,17 @@ impl MonkeyOcrV2 {
             .text
             .forward_causal(&inputs_embeds, &positions, &mut cache, true)?;
         let prompt_len = input_ids.len();
-        let mut logits = self
-            .text
-            .lm_logits(
-                &hidden
-                    .i((.., prompt_len - 1..prompt_len, ..))
-                    .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select prompt hidden", e))?,
-            )?
-            .i((0, 0, ..))
-            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select prompt logits", e))?;
-
+        let select = |hidden: &Tensor| -> Result<u32, Error> {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(ids) = self.text.greedy_ids(hidden)? {
+                return Ok(ids.reshape(())?.to_scalar()?);
+            }
+            select_greedy_token(&self.text.lm_logits(hidden)?.i((0, 0, ..))?)
+        };
+        if max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let mut token = select(&hidden.narrow(1, prompt_len - 1, 1)?)?;
         let mut generated = Vec::new();
         generated
             .try_reserve_exact(max_new_tokens)
@@ -322,13 +327,44 @@ impl MonkeyOcrV2 {
                 ),
             })?;
         for step in 0..max_new_tokens {
-            let token = select_greedy_token(&logits)?;
             if self.stop_token_ids.contains(&token) {
                 break;
             }
             generated.push(token);
             if step + 1 == max_new_tokens {
                 break;
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if self.speculate && crate::runtime::ngram_spec::ready(&generated) {
+                use crate::runtime::ngram_spec;
+                let cache = std::cell::RefCell::new(&mut cache);
+                let (ids, _) = ngram_spec::resume(
+                    generated,
+                    max_new_tokens,
+                    prompt_len,
+                    |block, offset| {
+                        let tokens = Tensor::new(block, &self.device)?.unsqueeze(0)?;
+                        let start = (prompt_len + offset) as i64;
+                        let positions = (start..start + block.len() as i64).collect::<Vec<_>>();
+                        let hidden = self.text.forward_causal(
+                            &self.text.embed(&tokens)?,
+                            &positions,
+                            &mut cache.borrow_mut(),
+                            true,
+                        )?;
+                        let ids = match self.text.greedy_ids(&hidden)? {
+                            Some(ids) => ids,
+                            None => self
+                                .text
+                                .lm_logits(&hidden)?
+                                .argmax(candle_core::D::Minus1)?,
+                        };
+                        Ok(ids.flatten_all()?.to_vec1()?)
+                    },
+                    |len| cache.borrow_mut().trim_to(len),
+                    |ids, token| ngram_spec::emit_until_stop(ids, token, &self.stop_token_ids),
+                )?;
+                return Ok(ids);
             }
             let token_ids = Tensor::new(&[[token]], &self.device)
                 .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "create decode token", e))?;
@@ -339,11 +375,7 @@ impl MonkeyOcrV2 {
                 &mut cache,
                 true,
             )?;
-            logits = self
-                .text
-                .lm_logits(&hidden)?
-                .i((0, 0, ..))
-                .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "select decode logits", e))?;
+            token = select(&hidden)?;
         }
         Ok(generated)
     }

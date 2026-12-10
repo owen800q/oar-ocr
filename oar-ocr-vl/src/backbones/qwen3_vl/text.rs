@@ -288,6 +288,24 @@ impl Qwen3Attention {
         let (batch, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let (q, k, v) = if attention_mask.is_none()
+            && row_spans.is_none()
+            && self.kv_cache.borrow().uses_q8(hidden_states, self.head_dim)
+        {
+            let (q, k, v) = self.project_qkv(hidden_states, cos, sin)?;
+            if let Some(out) = self
+                .kv_cache
+                .borrow_mut()
+                .append_q8(&q, &k, &v, self.scaling)?
+            {
+                return self.project_output(&out, batch, seq_len);
+            }
+            (q, k, v)
+        } else {
+            self.project_and_append(hidden_states, cos, sin)?
+        };
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         let (q, k, v) = self.project_and_append(hidden_states, cos, sin)?;
         let output = self.attend(&q, &k, &v, attention_mask, row_spans)?;
         self.project_output(&output, batch, seq_len)
@@ -759,7 +777,7 @@ fn attention_masked_single(
     scaling: f64,
     num_kv_groups: usize,
 ) -> Result<Tensor, Error> {
-    scaled_dot_product_attention_gqa(
+    crate::runtime::attention::speculative_decode_attention(
         q,
         k,
         v,
@@ -1264,6 +1282,16 @@ pub(crate) struct Qwen3VlTextModel {
 }
 
 impl Qwen3VlTextModel {
+    pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        for layer in &mut self.layers {
+            layer
+                .attention
+                .kv_cache
+                .get_mut()
+                .configure_quantization(mode);
+        }
+    }
+
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
@@ -1452,6 +1480,27 @@ impl Qwen3VlTextModel {
         let (cos, sin) = self
             .rotary_emb
             .forward(position_ids, inputs_embeds.dtype())?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if deepstack.is_none()
+            && attention_mask.is_none()
+            && row_spans.is_none()
+            && crate::runtime::metal::compact_half_rows(inputs_embeds)
+        {
+            return crate::runtime::metal::norm_add::swiglu_layers(
+                inputs_embeds,
+                &self.layers,
+                &self.norm,
+                crate::runtime::metal::norm_add::NextNorm::Standalone,
+                |layer| {
+                    (
+                        &layer.input_layernorm,
+                        &layer.post_attention_layernorm,
+                        &layer.mlp,
+                    )
+                },
+                |_, layer, x| layer.attention.forward(x, &cos, &sin, None, None),
+            );
+        }
         let mut hidden_states = inputs_embeds.clone();
         for (layer_index, layer) in self.layers.iter().enumerate() {
             hidden_states = layer.forward(&hidden_states, &cos, &sin, attention_mask, row_spans)?;
@@ -2189,6 +2238,14 @@ impl Qwen3VlTextModel {
         len
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
+        for layer in &self.layers {
+            layer.attention.kv_cache.borrow_mut().trim_to(len)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_cache(&self) {
         for layer in &self.layers {
             layer.clear_cache();
@@ -2752,6 +2809,63 @@ mod tests {
             attention_bias: false,
             tie_word_embeddings: true,
         }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn compact_decode_matches_unfused_layers_with_history() -> Result<(), Error> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let mut cfg = valid_tiny_config();
+        cfg.num_hidden_layers = 3;
+        cfg.hidden_size = 512;
+        cfg.num_attention_heads = 16;
+        cfg.num_key_value_heads = 4;
+        cfg.intermediate_size = 640;
+        let vb = random_varbuilder_typed(&cfg, &dev, DType::F16);
+        let load = || Qwen3VlTextModel::load(&cfg, vb.pp("model"), crate::Quantization::None);
+        let (fused, reference) = (load()?, load()?);
+        for step in 0..3 {
+            let x = fused.embed(&Tensor::new(&[[step as u32 + 1]], &dev)?)?;
+            let positions = Tensor::full(step as i64, (3, 1, 1), &dev)?;
+            let actual = fused.forward(&x, &positions, None, None, None)?;
+            let (cos, sin) = reference.rotary_emb.forward(&positions, x.dtype())?;
+            let mut expected = x;
+            for layer in &reference.layers {
+                expected = layer.forward(&expected, &cos, &sin, None, None)?;
+            }
+            let expected = reference.norm.forward(&expected)?;
+            assert_eq!(
+                crate::runtime::metal::float_bits(&expected)?,
+                crate::runtime::metal::float_bits(&actual)?
+            );
+        }
+        let mut start = 3;
+        for len in 2..=8 {
+            let tokens = Tensor::arange(1u32, 1 + len as u32, &dev)?.unsqueeze(0)?;
+            let embeds = fused.embed(&tokens)?;
+            let positions =
+                crate::backbones::qwen_vl_processing::text_position_ids(start, len, "test", &dev)?;
+            let actual = fused.forward(&embeds, &positions, None, None, None)?;
+            let mut rows = Vec::with_capacity(len);
+            for i in 0..len {
+                rows.push(reference.forward(
+                    &embeds.narrow(1, i, 1)?,
+                    &positions.narrow(2, i, 1)?,
+                    None,
+                    None,
+                    None,
+                )?);
+            }
+            assert_eq!(
+                crate::runtime::metal::float_bits(&actual)?,
+                crate::runtime::metal::float_bits(&Tensor::cat(&rows, 1)?)?,
+                "{len} verification rows"
+            );
+            start += len as i64;
+        }
+        Ok(())
     }
 
     #[test]

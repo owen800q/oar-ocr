@@ -13,6 +13,7 @@ use crate::{
     runtime::{
         cache::TrimmableKvCache,
         checkpoint::{collect_safetensors, load_json_config},
+        sampling::HeadOutput,
         trace::top3,
     },
 };
@@ -31,6 +32,8 @@ pub struct GraniteDocling {
     vision: Vision,
     text: Text,
     heads: Vec<Head>,
+    tile_batch: usize,
+    kv_quant: crate::KvCacheQuantization,
     tokenizer: Tokenizer,
     device: Device,
     dtype: DType,
@@ -101,6 +104,7 @@ impl GraniteDocling {
                 require(&format!("<row_{r}_col_{c}>"))?;
             }
         }
+        let kv_quant = runtime.kv_cache_quantization;
         let (device, dtype, quant) = runtime.resolve_all();
         let files = collect_safetensors(dir, NAME)?;
         let vb = crate::runtime::checkpoint::load_safetensors(&files, dtype, &device)?;
@@ -123,9 +127,20 @@ impl GraniteDocling {
         Ok(Self {
             config,
             processor,
+            kv_quant,
             vision,
             text,
             heads,
+            // Vision shares unified memory with the resident text checkpoint and its draft heads.
+            tile_batch: if device.is_metal()
+                && dtype == DType::F16
+                && quant != crate::Quantization::Q8
+            {
+                // Two dense F16 tiles preserve full-page location tokens.
+                2
+            } else {
+                8
+            },
             tokenizer,
             #[cfg(feature = "cuda")]
             _drain_guard: CudaGraphDrainGuard::new(&device),
@@ -195,6 +210,7 @@ impl GraniteDocling {
         let height = processor.size.height as usize;
         let width = processor.size.width as usize;
         let tile_elements = 3 * height * width;
+        let num_tiles = pixels.len() / tile_elements;
         let prompt = format!(
             "<|start_of_role|>user<|end_of_role|>{expanded}{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
             task.prompt()
@@ -203,7 +219,12 @@ impl GraniteDocling {
             .tokenizer
             .encode(prompt, false)
             .map_err(|e| Error::config(format!("{NAME} prompt: {e}")))?;
-        let ids = encoding.get_ids();
+        let ids = expand_tile_image_tokens(
+            encoding.get_ids(),
+            self.config.image_token_id,
+            num_tiles,
+            processing::SEQ,
+        )?;
         let cfg = &self.config.text_config;
         let capacity = ids
             .len()
@@ -218,20 +239,19 @@ impl GraniteDocling {
             .filter(|(_, t)| **t == self.config.image_token_id)
             .map(|(i, _)| i as u32)
             .collect();
-        if indices.len() != pixels.len() / tile_elements * processing::SEQ {
+        if indices.len() != num_tiles * processing::SEQ {
             return Err(Error::invalid_input(
                 "image placeholder count differs from tile features",
             ));
         }
         let positions = Tensor::new(indices.as_slice(), &self.device)?;
-        let embeds = self.text.embed.forward(&Tensor::new(ids, &self.device)?)?;
+        let embeds = self
+            .text
+            .embed
+            .forward(&Tensor::new(ids.as_slice(), &self.device)?)?;
         let mut taps = vec![Vec::new(); self.config.vision_config.deepstack_visual_indexes.len()];
-        // The converted checkpoint and all three draft heads share unified
-        // memory with vision prefill. Two tiles bound the F16 working set.
-        let bounded_vision = self.device.is_metal() && self.dtype == DType::F16;
-        let tile_batch = if bounded_vision { 2 } else { 8 };
         let mut slots = indices.as_chunks::<{ processing::SEQ }>().0.iter();
-        for batch in pixels.chunks(tile_batch * tile_elements) {
+        for batch in pixels.chunks(self.tile_batch * tile_elements) {
             let count = batch.len() / tile_elements;
             let batch = Tensor::from_slice(batch, (count, 3, height, width), &self.device)?
                 .to_dtype(self.dtype)?;
@@ -254,7 +274,7 @@ impl GraniteDocling {
             }
         }
         drop(pixels);
-        if bounded_vision {
+        if self.device.is_metal() && self.dtype == DType::F16 {
             self.device.synchronize()?;
         }
         let deep = taps
@@ -267,25 +287,31 @@ impl GraniteDocling {
         let _drain = (self.cuda_graphs && self.device.is_cuda())
             .then(|| CudaGraphDrainGuard::new(&self.device));
         let mut cache = (0..cfg.num_hidden_layers)
-            .map(|_| TrimmableKvCache::new(2, capacity))
+            .map(|_| TrimmableKvCache::new_with_quant(2, capacity, self.kv_quant))
             .collect::<Vec<_>>();
         let mut hidden =
             self.text
                 .forward(&embeds.unsqueeze(0)?, &rope, &mut cache, &deep, &positions)?;
         drop(deep);
         drop(embeds);
-        let last = self.text.logits(&hidden.i((.., ids.len() - 1, ..))?)?;
-        let first = greedy_ids(&last)?[0];
+        let last = hidden.i((.., ids.len() - 1, ..))?;
+        let first = match self.text.predictions(&last, traced)? {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            HeadOutput::Greedy(ids) => ids.reshape(())?.to_scalar()?,
+            HeadOutput::Logits(logits) => {
+                if traced {
+                    trace.step_top.push(top3(&logits)?);
+                }
+                greedy_ids(&logits)?[0]
+            }
+        };
         trace.tokens.push(first);
-        if traced {
-            trace.step_top.push(top3(&last)?);
-        }
         let mut verified = Vec::new();
         if !self.heads.is_empty() {
             verified.extend_from_slice(&ids[1..]);
         }
         verified.push(first);
-        let mut chain = Chain::new(self.heads.len(), capacity);
+        let mut chain = Chain::new(self.heads.len(), capacity, self.kv_quant);
         #[cfg(feature = "cuda")]
         let mut graph = super::graph::Graph::default();
         let mut rounds = 0;
@@ -317,22 +343,32 @@ impl GraniteDocling {
                     .text
                     .forward(&emb, &rope, &mut cache, &[], &positions)?,
             };
-            let logits = self.text.logits(&hidden)?.squeeze(0)?;
             verified.clear();
-            // The target contributes each matched draft and the first correction (or the bonus after a full match).
-            // Read predictions and their proposals in a single synchronization.
             let count = input.dim(0)?;
-            let decisions = if count == 1 {
-                greedy_ids(&logits)?
-            } else {
-                let draft = input.narrow(0, 1, count - 1)?;
-                if let Some(winners) = crate::runtime::sampling::device_greedy_rows(&logits, NAME)?
-                {
-                    Tensor::cat(&[&winners, &draft], 0)?.to_vec1::<u32>()?
+            let read_ids = |ids: Tensor| {
+                if count == 1 {
+                    ids.to_vec1::<u32>()
                 } else {
-                    let mut winners = greedy_ids(&logits)?;
-                    winners.extend(draft.to_vec1::<u32>()?);
-                    winners
+                    Tensor::cat(&[ids, input.narrow(0, 1, count - 1)?], 0)?.to_vec1::<u32>()
+                }
+            };
+            let (decisions, logits) = match self.text.predictions(&hidden, traced)? {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                HeadOutput::Greedy(ids) => (read_ids(ids)?, None),
+                HeadOutput::Logits(logits) => {
+                    let logits = logits.squeeze(0)?;
+                    let decisions = if count == 1 {
+                        greedy_ids(&logits)?
+                    } else if let Some(ids) =
+                        crate::runtime::sampling::device_greedy_rows(&logits, NAME)?
+                    {
+                        read_ids(ids)?
+                    } else {
+                        let mut ids = greedy_ids(&logits)?;
+                        ids.extend(input.narrow(0, 1, count - 1)?.to_vec1::<u32>()?);
+                        ids
+                    };
+                    (decisions, traced.then_some(logits))
                 }
             };
             let (winners, draft) = decisions.split_at(count);
@@ -341,7 +377,7 @@ impl GraniteDocling {
             }
             for (i, &token) in winners.iter().enumerate() {
                 trace.tokens.push(token);
-                if traced {
+                if let Some(logits) = &logits {
                     trace.step_top.push(top3(&logits.i(i)?)?);
                 }
                 verified.push(token);
@@ -365,5 +401,44 @@ impl GraniteDocling {
             );
         }
         Ok(trace)
+    }
+}
+
+/// Expand the leading `num_tiles` occurrences of `image_token_id` to
+/// `tokens_per_tile` copies each.
+fn expand_tile_image_tokens(
+    ids: &[u32],
+    image_token_id: u32,
+    num_tiles: usize,
+    tokens_per_tile: usize,
+) -> Result<Vec<u32>, Error> {
+    let extra = num_tiles.saturating_mul(tokens_per_tile.saturating_sub(1));
+    let mut expanded = Vec::with_capacity(ids.len() + extra);
+    let mut seen = 0usize;
+    for &id in ids {
+        if id == image_token_id && seen < num_tiles {
+            expanded.extend(std::iter::repeat_n(image_token_id, tokens_per_tile));
+            seen += 1;
+        } else {
+            expanded.push(id);
+        }
+    }
+    if seen != num_tiles {
+        return Err(Error::invalid_input(
+            "image placeholder count differs from tile features",
+        ));
+    }
+    Ok(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tile_image_tokens_expands_each_tile_placeholder() {
+        let expanded = expand_tile_image_tokens(&[1, 7, 2, 7, 3], 7, 2, 3).unwrap();
+        assert_eq!(expanded, vec![1, 7, 7, 7, 2, 7, 7, 7, 3]);
+        assert!(expand_tile_image_tokens(&[1, 7, 2], 7, 2, 3).is_err());
     }
 }

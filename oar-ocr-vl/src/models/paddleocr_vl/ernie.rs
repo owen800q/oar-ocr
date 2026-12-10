@@ -1,6 +1,6 @@
 use super::config::PaddleOcrVlConfig;
 use crate::attention::{
-    RotaryEmbedding, flash_attention, scaled_dot_product_attention_gqa, select_rope_sections,
+    RotaryEmbedding, flash_attention, select_rope_sections, speculative_decode_attention,
 };
 use crate::error::Error;
 use crate::runtime::cache::TrimmableKvCache;
@@ -176,7 +176,7 @@ impl Ernie4_5Attention {
         let is_causal = causal_mask.is_none();
         let attn_output = match flash {
             Some(attn) => attn,
-            None => scaled_dot_product_attention_gqa(
+            None => speculative_decode_attention(
                 &q,
                 &k_all,
                 &v_all,
@@ -441,6 +441,7 @@ impl crate::runtime::metal::regions::RegionDecoder for Ernie4_5Model {
             embeds,
             &self.layers,
             &self.norm,
+            crate::runtime::metal::norm_add::NextNorm::Standalone,
             |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
             |i, layer, normed| {
                 let attn = &layer.self_attn;
@@ -577,6 +578,7 @@ impl Ernie4_5Model {
                 inputs_embeds,
                 &self.layers,
                 &self.norm,
+                crate::runtime::metal::norm_add::NextNorm::Standalone,
                 |l| (&l.input_layernorm, &l.post_attention_layernorm, &l.mlp),
                 |_, layer, normed| layer.self_attn.forward(normed, cos, sin, causal_mask),
             );
@@ -786,6 +788,14 @@ impl Ernie4_5Model {
         let len = self.layers.first().map_or(0, |layer| layer.kv_cache_len());
         debug_assert!(self.layers.iter().all(|layer| layer.kv_cache_len() == len));
         len
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
+        for layer in &self.layers {
+            layer.self_attn.kv_cache.borrow_mut().trim_to(len)?;
+        }
+        Ok(())
     }
 
     pub fn clear_kv_cache(&self) {

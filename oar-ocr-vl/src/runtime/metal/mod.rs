@@ -2,6 +2,8 @@
 
 pub(crate) mod checkpoint;
 pub(crate) mod deep_encoder;
+pub(crate) mod kv_q8;
+mod lm_head;
 pub(crate) mod moe;
 pub(crate) mod norm_add;
 pub(crate) mod ops;
@@ -94,6 +96,31 @@ pub(crate) fn dispatch<P, const N: usize>(
     shape: Shape,
     grid: Grid,
 ) -> Result<(MetalStorage, Shape)> {
+    dispatch_with_output(
+        pipeline,
+        inputs,
+        params,
+        dtype,
+        shape,
+        grid,
+        OutputMemory::Private,
+    )
+}
+
+enum OutputMemory {
+    Private,
+    HostVisible,
+}
+
+fn dispatch_with_output<P, const N: usize>(
+    pipeline: &ComputePipeline,
+    inputs: [(&MetalStorage, &Layout); N],
+    params: &P,
+    dtype: DType,
+    shape: Shape,
+    grid: Grid,
+    memory: OutputMemory,
+) -> Result<(MetalStorage, Shape)> {
     let device = inputs[0].0.device();
     let elements = shape.elem_count();
     // Metal kernels use uint coordinates for both threads and threadgroups.
@@ -114,7 +141,12 @@ pub(crate) fn dispatch<P, const N: usize>(
         }
     };
     let output = MetalStorage::new(
-        device.new_buffer(elements, dtype, "VL custom op")?,
+        match memory {
+            OutputMemory::Private => device.new_buffer(elements, dtype, "VL custom op")?,
+            OutputMemory::HostVisible => {
+                device.allocate_buffer(elements * dtype.size_in_bytes())?
+            }
+        },
         device.clone(),
         elements,
         dtype,
@@ -249,3 +281,6 @@ mod tests {
         device.synchronize()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod vision_fixture;

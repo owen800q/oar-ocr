@@ -52,10 +52,10 @@ pub(super) struct Chain {
     committed: Vec<usize>,
 }
 impl Chain {
-    pub fn new(count: usize, capacity: usize) -> Self {
+    pub fn new(count: usize, capacity: usize, kv_quant: crate::KvCacheQuantization) -> Self {
         Self {
             kv: (0..count)
-                .map(|_| TrimmableKvCache::new(2, capacity))
+                .map(|_| TrimmableKvCache::new_with_quant(2, capacity, kv_quant))
                 .collect(),
             pending: vec![None; count],
             committed: vec![0; count],
@@ -105,7 +105,13 @@ impl Chain {
             self.committed[i] += count;
             rows = out.narrow(1, 0, count)?;
             previous_suffix = (i > 0).then(|| out.narrow(1, count, i)).transpose()?;
-            let logits = text.head.forward(&out.narrow(1, out.dim(1)? - 1, 1)?)?;
+            let last = out.narrow(1, out.dim(1)? - 1, 1)?;
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(ids) = text.head.try_metal_greedy_argmax(&last, 1.)? {
+                draft.push(ids);
+                continue;
+            }
+            let logits = text.head.forward(&last)?;
             let rows = logits.squeeze(0)?;
             let token = match device_greedy_rows(&rows, "Granite-Docling")
                 .map_err(|e| candle_core::Error::Msg(e.to_string()))?
