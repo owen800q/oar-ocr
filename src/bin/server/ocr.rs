@@ -170,7 +170,7 @@ impl OcrEngine {
     pub fn process(&self, image: RgbImage) -> Result<OAROCRResult, OcrError> {
         let results = self
             .ocr
-            .predict(vec![image])
+            .predict(std::slice::from_ref(&image))
             .map_err(|e| OcrError::Processing(e.to_string()))?;
 
         results
@@ -182,7 +182,7 @@ impl OcrEngine {
     /// Process multiple images (e.g., PDF pages) and return OCR results for each
     pub fn process_multiple(&self, images: Vec<RgbImage>) -> Result<Vec<OAROCRResult>, OcrError> {
         self.ocr
-            .predict(images)
+            .predict(&images)
             .map_err(|e| OcrError::Processing(e.to_string()))
     }
 
