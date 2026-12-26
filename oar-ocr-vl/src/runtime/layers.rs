@@ -1,6 +1,10 @@
 //! Shared decoder projections, feed-forward blocks and convolutional layers.
 
 use crate::Quantization;
+use candle_core::quantized::{
+    GgmlType, QStorage, QTensor,
+    k_quants::{BlockQ4_0, BlockQ4K, BlockQ8_0},
+};
 use candle_core::{D, DType, Device, DeviceLocation, Result, Tensor};
 use candle_nn::{BatchNorm, Conv2d, Conv2dConfig, Linear, Module, ModuleT, VarBuilder};
 
@@ -40,6 +44,59 @@ pub(crate) fn linear_forward(layer: &Linear, x: &Tensor) -> Result<Tensor> {
     layer.forward(x)
 }
 
+// Quantize independent groups of whole GGML blocks. Only non-contiguous
+// views need materializing, and then only at the original model precision.
+fn quantize_blocks<T: GgmlType + 'static>(weight: &Tensor, target: &Device) -> Result<QTensor> {
+    use candle_core::{CpuStorage, Storage};
+    use half::slice::HalfFloatSliceExt;
+    use rayon::prelude::*;
+
+    let weight = weight.contiguous()?;
+    let (storage, layout) = weight.storage_and_layout();
+    let Storage::Cpu(data) = &*storage else {
+        candle_core::bail!("expected a CPU weight for block quantization");
+    };
+    let (start, end) = layout.contiguous_offsets().expect("contiguous weight");
+    let mut blocks = vec![T::zeros(); (end - start) / T::BLCK_SIZE];
+    // 32 KiB scratch for Q8_0/Q4_0, 64 KiB for Q4K. F32 needs none.
+    let chunk = (16384 / T::BLCK_SIZE).min(256);
+    let convert = |scratch: &mut Vec<f32>, (i, dst): (usize, &mut [T])| {
+        let offset = start + i * chunk * T::BLCK_SIZE;
+        let len = dst.len() * T::BLCK_SIZE;
+        let range = offset..offset + len;
+        if let CpuStorage::F32(v) = data {
+            return T::from_float(&v[range], dst);
+        }
+        scratch.resize(len, 0.);
+        match data {
+            CpuStorage::F16(v) => v[range].convert_to_f32_slice(scratch),
+            CpuStorage::BF16(v) => v[range].convert_to_f32_slice(scratch),
+            _ => unreachable!("checked by supports_weight"),
+        }
+        T::from_float(scratch, dst);
+    };
+    if blocks.len() <= chunk {
+        if !blocks.is_empty() {
+            convert(&mut Vec::new(), (0, &mut blocks));
+        }
+    } else {
+        blocks
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each_init(Vec::new, convert);
+    }
+
+    // Candle exposes the aligned Vec<T> as borrowed bytes for a single upload.
+    let packed = QTensor::new(QStorage::Cpu(Box::new(blocks)), weight.shape())?;
+    if target.is_cpu() {
+        return Ok(packed);
+    }
+    QTensor::new(
+        QStorage::from_data(packed.data()?, target, T::DTYPE)?,
+        weight.shape(),
+    )
+}
+
 /// Decoder projection. Dense layers preserve Candle's original operator selection.
 #[derive(Clone, Debug)]
 pub(crate) enum LinearLayer {
@@ -47,6 +104,8 @@ pub(crate) enum LinearLayer {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     MetalQuantized(super::metal::quantized::MetalQuantizedLinear),
     CandleQuantized {
+        #[cfg(feature = "cuda")]
+        model_dtype: DType,
         matmul: candle_core::quantized::QMatMul,
         bias: Option<Tensor>,
         in_features: usize,
@@ -108,24 +167,22 @@ impl LinearLayer {
         quant: Quantization,
         target: &Device,
     ) -> Result<Self> {
-        use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+        use candle_core::quantized::QMatMul;
+        #[cfg(feature = "cuda")]
+        let model_dtype = cpu_weight.dtype();
         let (out_features, in_features) = cpu_weight.dims2()?;
-        let dtype = match quant {
-            Quantization::Q8 => GgmlDType::Q8_0,
-            Quantization::Q4 if in_features.is_multiple_of(256) => GgmlDType::Q4K,
-            Quantization::Q4 => GgmlDType::Q4_0,
+        let quantized = match quant {
+            Quantization::Q8 => quantize_blocks::<BlockQ8_0>(&cpu_weight, target)?,
+            Quantization::Q4 if in_features.is_multiple_of(256) => {
+                quantize_blocks::<BlockQ4K>(&cpu_weight, target)?
+            }
+            Quantization::Q4 => quantize_blocks::<BlockQ4_0>(&cpu_weight, target)?,
             Quantization::None => unreachable!(),
         };
-        // QTensor quantizes the entire underlying storage. Materialize even a
-        // contiguous F32 prefix view, whose backing buffer can have extra rows.
-        let weight = if cpu_weight.dtype() == DType::F32 {
-            cpu_weight.force_contiguous()?
-        } else {
-            cpu_weight.to_dtype(DType::F32)?.contiguous()?
-        };
         drop(cpu_weight);
-        let quantized = QTensor::quantize_onto(&weight, dtype, target)?;
         Ok(Self::CandleQuantized {
+            #[cfg(feature = "cuda")]
+            model_dtype,
             matmul: QMatMul::QTensor(std::sync::Arc::new(quantized)),
             bias,
             in_features,
@@ -213,10 +270,54 @@ impl LinearLayer {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn graph_linear(&self) -> Result<&Linear> {
+    pub(crate) fn graph_context(&self) -> Result<(DType, Device)> {
         match self {
-            Self::Dense(l) => Ok(l),
-            _ => candle_core::bail!("CUDA graph capture requires dense weights"),
+            Self::Dense(l) => Ok((l.weight().dtype(), l.weight().device().clone())),
+            Self::CandleQuantized {
+                matmul: candle_core::quantized::QMatMul::QTensor(w),
+                model_dtype,
+                ..
+            } => Ok((*model_dtype, w.device())),
+            _ => candle_core::bail!("unsupported CUDA graph projection"),
+        }
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn same_weights(&self, other: &Self) -> bool {
+        use candle_core::quantized::QMatMul::QTensor;
+        match (self, other) {
+            (Self::Dense(a), Self::Dense(b)) => {
+                a.weight().id() == b.weight().id()
+                    && a.bias().map(Tensor::id) == b.bias().map(Tensor::id)
+            }
+            (
+                Self::CandleQuantized {
+                    matmul: QTensor(a),
+                    bias: x,
+                    ..
+                },
+                Self::CandleQuantized {
+                    matmul: QTensor(b),
+                    bias: y,
+                    ..
+                },
+            ) => {
+                std::sync::Arc::ptr_eq(a, b)
+                    && x.as_ref().map(Tensor::id) == y.as_ref().map(Tensor::id)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn supports_cuda_graph(&self, rows: usize) -> bool {
+        match self {
+            Self::Dense(_) => true,
+            Self::CandleQuantized { in_features, .. } => {
+                super::decoder_graph::quantized_graph_shape(rows, *in_features)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::MetalQuantized(_) => false,
         }
     }
 
@@ -257,6 +358,7 @@ impl Module for LinearLayer {
                 bias,
                 in_features,
                 out_features,
+                ..
             } => {
                 let (shape, rows) = projection_shape(x, *in_features, *out_features)?;
                 if rows == 0 || *out_features == 0 {
@@ -271,16 +373,22 @@ impl Module for LinearLayer {
                     x.contiguous()?
                 }
                 .reshape((rows, *in_features))?;
-                let product = matmul.forward(&input);
+                #[cfg(not(feature = "cuda"))]
+                let product = matmul.forward(&input)?;
                 // Older CUDA kernels require F32 when the typed MMQ/MMVQ path declines.
                 #[cfg(feature = "cuda")]
-                let product = match product {
-                    Err(err) if input.device().is_cuda() && requires_f32(&err) => matmul
-                        .forward(&input.to_dtype(DType::F32)?)?
-                        .to_dtype(x.dtype()),
-                    other => other,
+                let product = if let Some(y) = super::decoder_graph::mmvq::project(matmul, &input)?
+                {
+                    y
+                } else {
+                    match matmul.forward(&input) {
+                        Err(err) if input.device().is_cuda() && requires_f32(&err) => matmul
+                            .forward(&input.to_dtype(DType::F32)?)?
+                            .to_dtype(x.dtype()),
+                        other => other,
+                    }?
                 };
-                let product = product?.reshape(shape)?;
+                let product = product.reshape(shape)?;
                 match bias {
                     Some(bias) => product.broadcast_add(&bias.to_dtype(x.dtype())?),
                     None => Ok(product),
@@ -427,10 +535,13 @@ impl<const N: usize> ParallelLinear<N> {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn graph_weight(&self) -> Result<&Tensor> {
+    pub(crate) fn graph_context(&self) -> Result<(DType, Device)> {
         match self {
-            Self::Packed { linear, .. } => linear.graph_linear().map(Linear::weight),
-            Self::Separate(linears) => Ok(linears[0].weight()),
+            Self::Packed { linear, .. } => linear.graph_context(),
+            Self::Separate(linears) => Ok((
+                linears[0].weight().dtype(),
+                linears[0].weight().device().clone(),
+            )),
         }
     }
 
@@ -720,6 +831,120 @@ mod tests {
             .to_scalar()
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn quantized_graph_replay_matches_eager_after_workspace_growth()
+    -> std::result::Result<(), crate::Error> {
+        use crate::runtime::decoder_graph::{
+            CudaGraphInputs, QUANTIZED_GRAPH_MAX_K, capture_decoder_graph, prewarm_quantized_mmvq,
+        };
+        let Ok(device) = crate::runtime::cuda::CudaTestDevice::new() else {
+            return Ok(());
+        };
+        prewarm_quantized_mmvq(&device)?;
+        let values = |x: &Tensor| {
+            x.to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+                .map(|v| v.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+        };
+        for (k, quant) in [
+            (96, Quantization::Q8),
+            (96, Quantization::Q4),
+            (256, Quantization::Q4),
+        ] {
+            for dtype in [DType::F16, DType::BF16, DType::F32] {
+                let w = Tensor::from_vec(projection_values(32 * k), (32, k), &device)?
+                    .to_dtype(dtype)?;
+                let head = LinearLayer::from_linear(Linear::new(w, None), quant)?;
+                for rows in [1, 8] {
+                    let inputs = CudaGraphInputs::new(
+                        "MMVQ",
+                        k,
+                        rows,
+                        1,
+                        DType::I64,
+                        dtype,
+                        rows,
+                        None,
+                        head.clone(),
+                        &device,
+                    )?;
+                    let graph = capture_decoder_graph(
+                        &device,
+                        "MMVQ",
+                        &(),
+                        inputs,
+                        |_, i| Ok(vec![i.lm_head.forward(&i.hidden)?]),
+                        rows,
+                    )?;
+                    for shift in [0., 0.375] {
+                        let x =
+                            Tensor::from_vec(projection_values(k * rows), (1, rows, k), &device)?
+                                .affine(1., shift)?
+                                .to_dtype(dtype)?;
+                        let expected = values(&head.forward(&x)?)?;
+                        graph.launch_hidden("MMVQ", &x, rows)?;
+                        assert_eq!(values(&graph.outputs[0])?, expected);
+                        if shift == 0.
+                            && rows == 1
+                            && dtype == DType::F16
+                            && quant == Quantization::Q8
+                        {
+                            // Make Candle replace its eager device workspace between replays.
+                            let wide = QUANTIZED_GRAPH_MAX_K + 512;
+                            let w = Tensor::zeros((1, wide), DType::F32, &Device::Cpu)?;
+                            let w = QTensor::quantize_onto(&w, GgmlDType::Q8_0, &device)?;
+                            let x = Tensor::ones((8, wide), DType::F32, &device)?;
+                            QMatMul::QTensor(std::sync::Arc::new(w)).forward(&x)?;
+                        }
+                    }
+                    graph.dispose();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_weight_identity_and_mmvq_bounds() -> Result<()> {
+        use super::super::decoder_graph::{
+            QUANTIZED_GRAPH_MAX_K, quantized_graph_shape, supports_graph_rows,
+        };
+        let w = Tensor::zeros((4, 32), DType::F32, &Device::Cpu)?;
+        let make = || {
+            Ok::<_, candle_core::Error>(Linear::new(
+                w.clone(),
+                Some(Tensor::zeros(4, DType::F32, &Device::Cpu)?),
+            ))
+        };
+        let dense = LinearLayer::Dense(make()?);
+        assert!(dense.same_weights(&dense.clone()));
+        assert!(!dense.same_weights(&LinearLayer::Dense(make()?)));
+        assert!(dense.supports_cuda_graph(9));
+        for quant in [Quantization::Q4, Quantization::Q8] {
+            let a = LinearLayer::from_linear(make()?, quant)?;
+            let mut b = a.clone();
+            assert!(a.same_weights(&b));
+            if let LinearLayer::CandleQuantized { bias, .. } = &mut b {
+                *bias = None;
+            }
+            assert!(!a.same_weights(&b));
+            assert!(!a.same_weights(&LinearLayer::from_linear(make()?, quant)?));
+            for rows in [0, 1, 8, 9] {
+                assert_eq!(a.supports_cuda_graph(rows), matches!(rows, 1 | 8));
+                assert_eq!(
+                    supports_graph_rows(quant, rows),
+                    a.supports_cuda_graph(rows)
+                );
+            }
+        }
+        assert!(supports_graph_rows(Quantization::None, 9));
+        assert!(quantized_graph_shape(8, QUANTIZED_GRAPH_MAX_K));
+        assert!(!quantized_graph_shape(1, QUANTIZED_GRAPH_MAX_K + 32));
+        Ok(())
+    }
+
     #[test]
     fn only_supported_cuda_quantization_stages_weights_on_cpu() {
         let stage_on_cpu = LinearLayer::stage_on_cpu;
@@ -779,6 +1004,10 @@ mod tests {
                         assert_eq!(w.dtype(), format);
                         assert_eq!(w.shape(), expected.shape());
                         assert_eq!(w.data()?, expected.data()?, "{dtype:?} {format:?}");
+                        // Exercise the same byte alignment checks as the CUDA upload,
+                        // including the dangling (but aligned) empty slice.
+                        let storage = QStorage::from_data(w.data()?, dev, format)?;
+                        assert_eq!(QTensor::new(storage, w.shape())?.data()?, expected.data()?);
                         if output == 0 {
                             assert_eq!(
                                 layer
@@ -788,6 +1017,42 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quantize_multichunk_views_matches_candle() -> Result<()> {
+        let dev = &Device::Cpu;
+        for (width, quant, format) in [
+            (96, Quantization::Q8, GgmlDType::Q8_0),
+            (96, Quantization::Q4, GgmlDType::Q4_0),
+            (256, Quantization::Q4, GgmlDType::Q4K),
+        ] {
+            let rows = 193;
+            let values: Vec<_> = (0..(rows + 2) * width)
+                .map(|i| ((i * 13 % 1021) as f32 - 511.) / 137.)
+                .collect();
+            let full = Tensor::from_slice(&values, (rows + 2, width), dev)?;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let full = full.to_dtype(dtype)?;
+                for view in [
+                    full.narrow(0, 1, rows)?,
+                    full.reshape((width, rows + 2))?.t()?.narrow(0, 0, rows)?,
+                ] {
+                    let expected = QTensor::quantize(&view.force_contiguous()?, format)?;
+                    let layer = LinearLayer::from_linear(Linear::new(view, None), quant)?;
+                    let LinearLayer::CandleQuantized {
+                        matmul: QMatMul::QTensor(w),
+                        ..
+                    } = layer
+                    else {
+                        panic!("expected quantized weight");
+                    };
+                    assert_eq!(w.shape(), expected.shape());
+                    assert!(w.data()? == expected.data()?, "{dtype:?} {format:?}");
                 }
             }
         }

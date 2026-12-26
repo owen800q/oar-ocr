@@ -29,7 +29,7 @@ use crate::runtime::cuda::dynamic_kv::DynamicKvAppend;
 #[cfg(feature = "cuda")]
 use crate::runtime::decoder_graph::{
     CudaGraphDrainGuard, CudaGraphInputs, DecoderCudaGraph, DisposableGraph, GraphSlot,
-    capture_decoder_graph, decoder_cache_capacity,
+    decoder_cache_capacity, try_capture_decoder_graph,
 };
 #[cfg(feature = "cuda")]
 use candle_core::Device;
@@ -373,7 +373,7 @@ impl DeepSeekV2Attention {
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
         let (q, k, v) = self.project_qkv(hidden_states, cos, sin)?;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let (k, v) =
             if attention_mask.is_none() && self.kv_cache.borrow().uses_q8(&q, self.head_dim) {
                 if let Some(out) = self
@@ -387,7 +387,7 @@ impl DeepSeekV2Attention {
             } else {
                 self.kv_cache.borrow_mut().append(&k, &v)?
             };
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
         let (k, v) = self
             .kv_cache
             .borrow_mut()
@@ -433,12 +433,9 @@ impl DeepSeekV2Attention {
 
     #[cfg(feature = "cuda")]
     fn prepare_dynamic_cache(&self, query_len: usize, cache_len: usize) -> Result<(), Error> {
-        let template = Tensor::zeros(
-            (1, self.heads, query_len, self.head_dim),
-            self.qkv.graph_weight()?.dtype(),
-            self.qkv.graph_weight()?.device(),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
+        let (dtype, device) = self.qkv.graph_context()?;
+        let template = Tensor::zeros((1, self.heads, query_len, self.head_dim), dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         self.kv_cache
             .borrow_mut()
             .initialize_storage_with_capacity(&template, cache_len)
@@ -1187,6 +1184,10 @@ pub(crate) struct DeepSeekV2TextModel {
 
 impl DeepSeekV2TextModel {
     pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        #[cfg(feature = "cuda")]
+        if mode == crate::KvCacheQuantization::Q8 {
+            self.set_cuda_graphs(false);
+        }
         for layer in &mut self.layers {
             layer
                 .attention
@@ -1196,10 +1197,21 @@ impl DeepSeekV2TextModel {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_graphs_enabled(&self) -> bool {
+        self.cuda_graphs
+    }
+
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            // A later builder call must not restore graphs backed by dense KV.
+            let enabled = enabled
+                && self
+                    .layers
+                    .first()
+                    .is_none_or(|layer| layer.attention.kv_cache.borrow().allows_dense_graphs());
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
             }
@@ -1232,7 +1244,7 @@ impl DeepSeekV2TextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -1465,7 +1477,11 @@ impl DeepSeekV2TextModel {
         query_len: usize,
         lm_head: &LinearLayer,
     ) -> Result<Option<usize>, Error> {
-        if query_len == 0 || !self.cuda_graphs {
+        if query_len == 0
+            || !self.cuda_graphs
+            || !crate::runtime::decoder_graph::supports_graph_rows(self.quantization, query_len)
+            || !lm_head.supports_cuda_graph(query_len)
+        {
             self.invalidate_cuda_graph();
             return Ok(None);
         }
@@ -1505,7 +1521,7 @@ impl DeepSeekV2TextModel {
 
         self.invalidate_cuda_graph();
         self.capture_verification_cuda_graph(cache_len, query_len, lm_head)?;
-        Ok(Some(cache_len))
+        Ok(self.verification_graph.is_some().then_some(cache_len))
     }
 
     /// Capture the decode graph against an existing fixed-capacity bucket
@@ -1570,12 +1586,12 @@ impl DeepSeekV2TextModel {
             embeddings.dtype(),
             query_len,
             None,
-            lm_head.graph_linear()?.clone(),
+            lm_head.clone(),
             device,
         )?;
-        let graph = capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len)?;
+        let graph = try_capture_decoder_graph(device, MODEL_NAME, self, inputs, body, cache_len);
         self.clear_kv_cache();
-        Ok(Some(graph))
+        Ok(graph)
     }
 
     #[cfg(feature = "cuda")]
@@ -1697,10 +1713,21 @@ impl DeepSeekV2TextModel {
         self.invalidate_cuda_graph();
     }
 
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn live_q8_len(&self) -> Option<usize> {
+        let len = self.kv_cache_len();
+        (len > 0
+            && self
+                .layers
+                .iter()
+                .all(|l| l.attention.kv_cache.borrow().storage().is_none()))
+        .then_some(len)
+    }
+
     /// Whether the decode and verification graphs are currently captured —
     /// lets the GPU self-check assert the mid-generation captures really ran
     /// (they are bf16/f16-gated).
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(feature = "cuda", test))]
     pub(crate) fn graphs_captured(&self) -> (bool, bool) {
         (
             self.decode_graph.is_some(),

@@ -288,7 +288,7 @@ impl Qwen3Attention {
         let (batch, seq_len, _) = hidden_states
             .dims3()
             .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "attention input", e))?;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         let (q, k, v) = if attention_mask.is_none()
             && row_spans.is_none()
             && self.kv_cache.borrow().uses_q8(hidden_states, self.head_dim)
@@ -305,7 +305,7 @@ impl Qwen3Attention {
         } else {
             self.project_and_append(hidden_states, cos, sin)?
         };
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
         let (q, k, v) = self.project_and_append(hidden_states, cos, sin)?;
         let output = self.attend(&q, &k, &v, attention_mask, row_spans)?;
         self.project_output(&output, batch, seq_len)
@@ -561,12 +561,9 @@ impl Qwen3Attention {
         head_dim: usize,
         cache_len: usize,
     ) -> Result<(), Error> {
-        let template = Tensor::zeros(
-            (batch, kv_heads, query_len, head_dim),
-            self.qkv_proj.graph_weight()?.dtype(),
-            self.qkv_proj.graph_weight()?.device(),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
+        let (dtype, device) = self.qkv_proj.graph_context()?;
+        let template = Tensor::zeros((batch, kv_heads, query_len, head_dim), dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         self.kv_cache
             .borrow_mut()
             .initialize_storage_with_capacity(&template, cache_len)
@@ -586,7 +583,7 @@ impl Qwen3Attention {
     /// keeps decoding on the retained prefix).
     #[cfg(feature = "cuda")]
     fn release_dynamic_cache_batch(&self) -> Result<(), Error> {
-        let device = self.qkv_proj.graph_weight()?.device().clone();
+        let (_, device) = self.qkv_proj.graph_context()?;
         // Shrink, not take: at the ladder ceiling the live history must
         // survive. A failed shrink (OOM) is a hard error: keeping the
         // graph-referenced bucket would let a later organic append
@@ -625,12 +622,9 @@ impl Qwen3Attention {
         head_dim: usize,
         cache_len: usize,
     ) -> Result<(), Error> {
-        let template = Tensor::zeros(
-            (batch, kv_heads, query_len, head_dim),
-            self.qkv_proj.graph_weight()?.dtype(),
-            self.qkv_proj.graph_weight()?.device(),
-        )
-        .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
+        let (dtype, device) = self.qkv_proj.graph_context()?;
+        let template = Tensor::zeros((batch, kv_heads, query_len, head_dim), dtype, &device)
+            .map_err(|e| candle_to_ocr_inference(MODEL_NAME, "dynamic KV template", e))?;
         let released = self
             .kv_cache
             .borrow_mut()
@@ -1208,7 +1202,7 @@ struct BatchDecodeGraphInputs {
     kv_positions: Tensor,
     pad_bounds: CudaGraphPerRowU32,
     /// The LM head read inside the captured region.
-    lm_head: candle_nn::Linear,
+    lm_head: LinearLayer,
 }
 
 #[cfg(feature = "cuda")]
@@ -1283,6 +1277,10 @@ pub(crate) struct Qwen3VlTextModel {
 
 impl Qwen3VlTextModel {
     pub(crate) fn configure_kv_quantization(&mut self, mode: crate::KvCacheQuantization) {
+        #[cfg(feature = "cuda")]
+        if mode == crate::KvCacheQuantization::Q8 {
+            self.set_cuda_graphs(false);
+        }
         for layer in &mut self.layers {
             layer
                 .attention
@@ -1295,7 +1293,13 @@ impl Qwen3VlTextModel {
     pub(crate) fn set_cuda_graphs(&mut self, enabled: bool) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_graphs = enabled && self.quantization == crate::Quantization::None;
+            // A later builder call must not restore graphs backed by dense KV.
+            let enabled = enabled
+                && self
+                    .layers
+                    .first()
+                    .is_none_or(|layer| layer.attention.kv_cache.borrow().allows_dense_graphs());
+            self.cuda_graphs = enabled;
             if !enabled {
                 self.invalidate_cuda_graph();
                 self.invalidate_batch_cuda_graph();
@@ -1442,7 +1446,7 @@ impl Qwen3VlTextModel {
         let _drain_guard = CudaGraphDrainGuard::new(vb.device());
         Ok(Self {
             #[cfg(feature = "cuda")]
-            cuda_graphs: quant == crate::Quantization::None,
+            cuda_graphs: true,
             #[cfg(feature = "cuda")]
             quantization: quant,
             #[cfg(feature = "cuda")]
@@ -1607,7 +1611,10 @@ impl Qwen3VlTextModel {
             return Ok(());
         }
         #[cfg(feature = "cuda")]
-        if !self.cuda_graphs {
+        if !self.cuda_graphs
+            || !crate::runtime::decoder_graph::supports_graph_rows(self.quantization, batch)
+            || !lm_head.supports_cuda_graph(batch)
+        {
             self.invalidate_cuda_graph();
             self.invalidate_batch_cuda_graph();
             return Ok(());
@@ -1753,7 +1760,7 @@ impl Qwen3VlTextModel {
             row_starts,
             kv_positions,
             pad_bounds,
-            lm_head: lm_head.graph_linear()?.clone(),
+            lm_head: lm_head.clone(),
         };
         let graph = capture_decoder_graph(
             &device,
@@ -2099,7 +2106,7 @@ impl Qwen3VlTextModel {
             embeddings.dtype(),
             append_slot + query_len,
             kv_positions,
-            lm_head.graph_linear()?.clone(),
+            lm_head.clone(),
             &device,
         )?;
         let graph = capture_decoder_graph(
@@ -2218,6 +2225,22 @@ impl Qwen3VlTextModel {
         })?))
     }
 
+    // Eager verification may outgrow the graph's fixed KV storage.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prepare_speculative_append(&self, end: usize) -> Result<(), Error> {
+        if self
+            .decode_graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|g| end > g.graph.cache_len)
+        {
+            self.invalidate_cuda_graph();
+            self.invalidate_batch_cuda_graph();
+            self.release_dynamic_caches()?;
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "cuda")]
     fn invalidate_cuda_graph(&self) {
         self.decode_graph.clear();
@@ -2238,7 +2261,7 @@ impl Qwen3VlTextModel {
         len
     }
 
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn trim_kv_cache(&self, len: usize) -> Result<(), Error> {
         for layer in &self.layers {
             layer.attention.kv_cache.borrow_mut().trim_to(len)?;
