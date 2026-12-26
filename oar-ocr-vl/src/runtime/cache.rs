@@ -10,6 +10,85 @@
 
 use candle_core::{Result, Tensor};
 
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+#[derive(Debug, Clone)]
+enum Q8Kv {
+    #[cfg(feature = "cuda")]
+    Cuda(super::cuda::kv_q8::CudaQ8Kv),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal(super::metal::kv_q8::MetalQ8Kv),
+}
+
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+impl Q8Kv {
+    fn supported(device: &candle_core::Device) -> bool {
+        #[cfg(all(feature = "cuda", feature = "metal", target_os = "macos"))]
+        {
+            device.is_cuda() || super::metal::supports_apple7(device)
+        }
+        #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+        {
+            device.is_cuda()
+        }
+        #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+        {
+            super::metal::supports_apple7(device)
+        }
+    }
+
+    fn new(k: &Tensor, capacity: usize) -> Result<Self> {
+        match k.device() {
+            #[cfg(feature = "cuda")]
+            candle_core::Device::Cuda(_) => {
+                super::cuda::kv_q8::CudaQ8Kv::new(k, capacity).map(Self::Cuda)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            candle_core::Device::Metal(_) => {
+                super::metal::kv_q8::MetalQ8Kv::new(k, capacity).map(Self::Metal)
+            }
+            _ => candle_core::bail!("unsupported Q8 KV device"),
+        }
+    }
+
+    fn copy_prefix(&mut self, old: &Self, len: usize) -> Result<()> {
+        match (self, old) {
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(dst), Self::Cuda(src)) => dst.copy_prefix(src, len),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            (Self::Metal(dst), Self::Metal(src)) => dst.copy_prefix(src, len),
+            #[cfg(all(feature = "cuda", feature = "metal", target_os = "macos"))]
+            _ => candle_core::bail!("Q8 cache backend changed"),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(cache) => cache.capacity(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(cache) => cache.capacity(),
+        }
+    }
+
+    fn append(&self, k: &Tensor, v: &Tensor, start: usize) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(cache) => cache.append(k, v, start),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(cache) => cache.append(k, v, start),
+        }
+    }
+
+    fn attend(&self, q: &Tensor, len: usize, scale: f64) -> Result<Tensor> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(cache) => cache.attend(q, len, scale),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(cache) => cache.attend(q, len, scale),
+        }
+    }
+}
+
 /// Append-and-trim KV cache.
 ///
 /// `Clone` mirrors `candle_nn::kv_cache::KvCache::Clone`: it produces a
@@ -36,10 +115,10 @@ pub struct TrimmableKvCache {
     /// first append) and the `max_seq_len()` accessor; organic growth in
     /// `append` does not preallocate to this size.
     configured_capacity: usize,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     quantization: crate::KvCacheQuantization,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    q8: Option<Box<super::metal::kv_q8::MetalQ8Kv>>,
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    q8: Option<Box<Q8Kv>>,
 }
 
 // `TrimmableKvCache` lives at the crate root so every model's attention path
@@ -57,11 +136,25 @@ impl TrimmableKvCache {
             cur_len: 0,
             capacity: 0,
             configured_capacity: max_len,
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             quantization: crate::KvCacheQuantization::None,
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
             q8: None,
         }
+    }
+
+    /// Borrow the backing tensors of a single CUDA slot while its owner holds the graph lock.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn from_slot(k: &Tensor, v: &Tensor, len: usize) -> Result<Self> {
+        let (batch, _, capacity, _) = k.dims4()?;
+        if batch != 1 || k.dims() != v.dims() {
+            candle_core::bail!("invalid single-slot KV layout");
+        }
+        let mut cache = Self::new(2, capacity);
+        cache.capacity = capacity;
+        cache.storage = Some((k.clone(), v.clone()));
+        cache.set_current_len(len)?;
+        Ok(cache)
     }
 
     pub fn new_with_quant(
@@ -76,29 +169,34 @@ impl TrimmableKvCache {
 
     // Called when constructing a decoder, before the first append.
     pub(crate) fn configure_quantization(&mut self, _mode: crate::KvCacheQuantization) {
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         {
             self.quantization = _mode;
         }
     }
 
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(feature = "cuda")]
+    pub(crate) fn allows_dense_graphs(&self) -> bool {
+        self.quantization != crate::KvCacheQuantization::Q8
+    }
+
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn uses_q8(&self, x: &Tensor, dim: usize) -> bool {
         self.quantization == crate::KvCacheQuantization::Q8
             && self.cat_dim == 2
             && self.kv.is_none()
-            && x.dims()[0] == 1
+            && x.dims().first() == Some(&1)
             && matches!(dim, 64 | 128)
             && matches!(
                 x.dtype(),
                 candle_core::DType::F16 | candle_core::DType::BF16
             )
-            && super::metal::supports_apple7(x.device())
+            && Q8Kv::supported(x.device())
     }
 
     /// Append once. For the initial multi-token prompt the caller attends to
     /// the original K/V. Subsequent rows attend to their respective live prefix.
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn append_q8(
         &mut self,
         q: &Tensor,
@@ -108,7 +206,8 @@ impl TrimmableKvCache {
     ) -> Result<Option<Tensor>> {
         let (batch, heads, seq, dim) = q.dims4()?;
         let (kb, kh, ks, kd) = k.dims4()?;
-        if batch != 1
+        if !self.uses_q8(q, dim)
+            || batch != 1
             || kb != batch
             || kh == 0
             || heads == 0
@@ -150,7 +249,7 @@ impl TrimmableKvCache {
             } else {
                 capacity
             };
-            let grown = super::metal::kv_q8::MetalQ8Kv::new(k, capacity)?;
+            let mut grown = Q8Kv::new(k, capacity)?;
             if let Some(old) = &self.q8 {
                 grown.copy_prefix(old, past)?;
             }
@@ -171,7 +270,7 @@ impl TrimmableKvCache {
     /// Append `(k_new, v_new)` into preallocated storage and return current
     /// logical K/V views.
     pub fn append(&mut self, k_new: &Tensor, v_new: &Tensor) -> Result<(Tensor, Tensor)> {
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         if self.q8.is_some() {
             if self.cur_len != 0 {
                 candle_core::bail!("cannot append dense KV to a live Q8 prefix");
@@ -279,7 +378,7 @@ impl TrimmableKvCache {
         if len >= self.cur_len {
             return Ok(());
         }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         if self.q8.is_some() {
             self.cur_len = len;
             return Ok(());
@@ -325,7 +424,7 @@ impl TrimmableKvCache {
         if indices.iter().enumerate().all(|(i, &x)| x as usize == i) {
             return self.trim_to(indices.len());
         }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         if self.q8.is_some() {
             candle_core::bail!("Q8 keep_indices only supports an identity prefix");
         }
@@ -622,7 +721,7 @@ impl TrimmableKvCache {
     }
 
     pub fn reset(&mut self) {
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
         if self.q8.take().is_some() {
             self.capacity = 0;
         }
@@ -645,6 +744,27 @@ impl TrimmableKvCache {
 mod tests {
     use super::*;
     use candle_core::{DType, Device};
+
+    #[test]
+    fn slot_verification_rollback_and_replay_share_storage() -> Result<()> {
+        let k = Tensor::zeros((1, 1, 6, 1), DType::F32, &Device::Cpu)?;
+        let v = k.zeros_like()?;
+        let mut cache = TrimmableKvCache::from_slot(&k, &v, 2)?;
+        let block = Tensor::ones((1, 1, 3, 1), DType::F32, &Device::Cpu)?;
+        cache.append(&block, &block)?;
+        cache.trim_to(3)?;
+        // Simulate a single graph replay overwriting the first rejected row.
+        k.slice_set(&Tensor::new(&[[[[2f32]]]], &Device::Cpu)?, 2, 3)?;
+        cache.set_current_len(4)?;
+        assert_eq!(
+            cache.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            [0., 0., 1., 2.]
+        );
+        assert_eq!(v.flatten_all()?.to_vec1::<f32>()?, [0., 0., 1., 1., 1., 0.]);
+        assert_eq!(cache.storage().unwrap().0.id(), k.id());
+        assert!(TrimmableKvCache::from_slot(&k, &v, 7).is_err());
+        Ok(())
+    }
 
     #[test]
     fn append_trim_reset_and_latent_widths() -> Result<()> {

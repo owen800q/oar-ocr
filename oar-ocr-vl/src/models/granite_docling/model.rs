@@ -147,7 +147,7 @@ impl GraniteDocling {
             device,
             dtype,
             #[cfg(feature = "cuda")]
-            cuda_graphs: options.cuda_graphs && quant == crate::Quantization::None,
+            cuda_graphs: options.cuda_graphs && kv_quant != crate::KvCacheQuantization::Q8,
         })
     }
     /// Generate native DocLang text, retaining the tokenizer's structural tokens.
