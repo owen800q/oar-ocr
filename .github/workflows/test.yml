@@ -128,7 +128,7 @@ jobs:
       fail-fast: false
       matrix:
         # Pushes, manual runs and unclassified PRs run all platforms. Pin macOS for ort-sys (#145);
-        # macos-15 matches build.yml, as macos-26 runners often queue too long.
+        # macos-15 because macos-26 runners often queue too long.
         os: ${{ fromJSON(needs.changes.outputs.os || '["ubuntu-latest","windows-latest","macos-15"]') }}
     steps:
       - name: Checkout repository
