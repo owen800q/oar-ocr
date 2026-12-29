@@ -324,17 +324,31 @@ jobs:
     name: Create Release
     needs: [prepare, build, build-macos]
     runs-on: ubuntu-latest
-    # GitHub cancels a job that never got a runner, so "cancelled" means there was no
-    # macOS machine: release without it. Re-running that job adds the file to the same
-    # release. A macOS build that really fails still stops the release.
+    # Runs whatever happened to the macOS build; the first step checks that.
     if: >-
       !cancelled() &&
       needs.prepare.outputs.release == 'true' &&
-      needs.build.result == 'success' &&
-      contains(fromJSON('["success", "cancelled", "skipped"]'), needs.build-macos.result)
+      needs.build.result == 'success'
     permissions:
+      actions: read
       contents: write
     steps:
+      # Release without macOS only if GitHub never gave that job a runner (cancelled,
+      # runner_id 0). Re-running the job adds the file to the same release. A macOS
+      # build that really fails still stops the release.
+      - name: Check macOS build
+        if: needs.build-macos.result != 'success' && needs.build-macos.result != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NO_RUNNER=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
+            [.jobs[] | select(.name == "Build aarch64-apple-darwin")]
+            | length > 0 and all(.[]; .conclusion == "cancelled" and (.runner_id // 0) == 0)')
+          if [ "$NO_RUNNER" != "true" ]; then
+            echo "::error::The macOS build failed, not releasing"
+            exit 1
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
