@@ -15,6 +15,10 @@ on:
         description: 'Release tag (e.g., v0.3.0)'
         required: false
         default: ''
+      ref:
+        description: 'Commit to build (defaults to the selected branch)'
+        required: false
+        default: ''
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,21 +34,55 @@ jobs:
   prepare:
     name: Decide release tag
     runs-on: ubuntu-latest
-    # For main pushes, only release when tests passed on a push (not a PR).
+    # For main pushes, only release for test runs on a push (not a PR).
     if: >-
       github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push')
+      github.event.workflow_run.event == 'push'
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      build: ${{ steps.tests.outputs.build }}
+      macos: ${{ steps.tests.outputs.macos }}
       sha: ${{ steps.tag.outputs.sha }}
       tag: ${{ steps.tag.outputs.tag }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
       release: ${{ steps.tag.outputs.release }}
     steps:
+      # Release when the tests passed, or when the only thing missing is a macOS
+      # test job that GitHub never gave a runner (cancelled, runner_id 0). In that
+      # case leave macOS out: re-running the tests adds it to the same release.
+      - name: Check test results
+        id: tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          TEST_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          BUILD=true; MACOS=true
+          if [ -n "$TEST_RUN" ] && [ "$CONCLUSION" != "success" ]; then
+            MACOS=false
+            BUILD=false
+            if [ "$CONCLUSION" = "failure" ]; then
+              BUILD=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TEST_RUN/jobs?per_page=100" --jq '
+                [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+                | length > 0 and all(.[];
+                    (.name | startswith("Test (macos")) and
+                    .conclusion == "cancelled" and (.runner_id // 0) == 0)')
+            fi
+            if [ "$BUILD" = "true" ]; then
+              echo "::warning::No macOS runner was available for the tests, releasing without macOS"
+            else
+              echo "::notice::Tests did not pass ($CONCLUSION), not releasing"
+            fi
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "macos=$MACOS" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.event.inputs.ref || github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
 
       - name: Compute tag
@@ -59,20 +97,26 @@ jobs:
 
           if [ "$EVENT" = "push" ]; then
             # A pushed v* tag: release exactly that tag.
-            TAG="$GITHUB_REF_NAME"; PRERELEASE=false
+            TAG="$GITHUB_REF_NAME"
           elif [ "$EVENT" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"; PRERELEASE=false
+            TAG="$INPUT_TAG"
           else
             # New commit on main. The first commit with a new Cargo.toml
             # version gets a normal release (vX.Y.Z); later commits on the
-            # same version get a pre-release (vX.Y.Z-build.N).
+            # same version get a pre-release (vX.Y.Z-build.N). A commit that was
+            # already released keeps its tag, so missing files are added there.
             VERSION=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
-            if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-              TAG="v$VERSION-build.$RUN_NUMBER"; PRERELEASE=true
+            TAG=$(git tag --points-at HEAD --list "v$VERSION" "v$VERSION-build.*" | head -n 1)
+            if [ -n "$TAG" ]; then
+              echo "This commit was already released as $TAG"
+            elif git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+              TAG="v$VERSION-build.$RUN_NUMBER"
             else
-              TAG="v$VERSION"; PRERELEASE=false
+              TAG="v$VERSION"
             fi
           fi
+
+          case "$TAG" in *-*) PRERELEASE=true ;; *) PRERELEASE=false ;; esac
 
           if [ -n "$TAG" ]; then RELEASE=true; else RELEASE=false; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -83,6 +127,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -104,16 +149,6 @@ jobs:
             pdfium_name: pdfium-linux-arm64
             lib_name: libpdfium.so
 
-          # macOS Apple Silicon
-          - target: aarch64-apple-darwin
-            # Cross-compiled from Intel: arm64 macOS runners often queue past the 15 min
-            # limit. The binary is only built and packaged here, never run.
-            os: macos-15-intel
-            artifact_name: oar-ocr-server-macos-arm64
-            cross: false
-            pdfium_name: pdfium-mac-arm64
-            lib_name: libpdfium.dylib
-
           # Windows x86_64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -122,7 +157,7 @@ jobs:
             pdfium_name: pdfium-win-x64
             lib_name: pdfium.dll
 
-    steps:
+    steps: &build-steps
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -264,14 +299,56 @@ jobs:
           path: ${{ matrix.artifact_name }}.zip
           retention-days: 7
 
+  # Separate from the other platforms so a missing macOS runner can't block them.
+  build-macos:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.macos == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # macOS Apple Silicon
+          - target: aarch64-apple-darwin
+            # Cross-compiled from Intel: arm64 macOS runners often queue past the 15 min
+            # limit. The binary is only built and packaged here, never run.
+            os: macos-15-intel
+            artifact_name: oar-ocr-server-macos-arm64
+            cross: false
+            pdfium_name: pdfium-mac-arm64
+            lib_name: libpdfium.dylib
+
+    steps: *build-steps
+
   release:
     name: Create Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-macos]
     runs-on: ubuntu-latest
-    if: needs.prepare.outputs.release == 'true'
+    # Runs whatever happened to the macOS build; the first step checks that.
+    if: >-
+      !cancelled() &&
+      needs.prepare.outputs.release == 'true' &&
+      needs.build.result == 'success'
     permissions:
+      actions: read
       contents: write
     steps:
+      # Release without macOS only if GitHub never gave that job a runner (cancelled,
+      # runner_id 0). Re-running the job adds the file to the same release. A macOS
+      # build that really fails still stops the release.
+      - name: Check macOS build
+        if: needs.build-macos.result != 'success' && needs.build-macos.result != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NO_RUNNER=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
+            [.jobs[] | select(.name == "Build aarch64-apple-darwin")]
+            | length > 0 and all(.[]; .conclusion == "cancelled" and (.runner_id // 0) == 0)')
+          if [ "$NO_RUNNER" != "true" ]; then
+            echo "::error::The macOS build failed, not releasing"
+            exit 1
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -286,6 +363,21 @@ jobs:
           find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} release/ \;
           ls -la release/
 
+      - name: Check macOS download
+        id: macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          FILE=oar-ocr-server-macos-arm64.tar.gz
+          if [ -f "release/$FILE" ] ||
+             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name' 2>/dev/null | grep -qx "$FILE"; then
+            echo "download=\`$FILE\`" >> "$GITHUB_OUTPUT"
+          else
+            echo "download=Not available yet, will be added here" >> "$GITHUB_OUTPUT"
+            echo "::warning::$TAG is released without $FILE because no macOS runner was available"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -295,6 +387,8 @@ jobs:
           draft: false
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           files: release/*
+          # Never replace files people may already have downloaded.
+          overwrite_files: false
           generate_release_notes: true
           body: |
             ## Downloads
@@ -305,7 +399,7 @@ jobs:
             |----------|----------|
             | Linux x64 | `oar-ocr-server-linux-x64.tar.gz` |
             | Linux ARM64 | `oar-ocr-server-linux-arm64.tar.gz` |
-            | macOS Apple Silicon | `oar-ocr-server-macos-arm64.tar.gz` |
+            | macOS Apple Silicon | ${{ steps.macos.outputs.download }} |
             | Windows x64 | `oar-ocr-server-windows-x64.zip` |
 
             ## Usage
