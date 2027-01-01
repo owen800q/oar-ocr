@@ -192,16 +192,20 @@ jobs:
         run: cargo test --all
 
   test-macos:
-    name: Test (macos-15)
+    name: Test (macos-15-intel)
     needs: [changes, preflight]
     if: needs.changes.outputs.macos_scope != 'none'
-    # Pin macos-15 (macos-26 runners often queue too long) and key rust-cache on the
-    # canonical Xcode path for ort-sys (#145).
+    # Intel, because arm64 macOS runners often queue past the 15 min limit. Key rust-cache
+    # on the canonical Xcode path for ort-sys (#145).
     # ARM64/NEON coverage runs on ubuntu-24.04-arm above so macOS stays focused on Darwin/Metal/CoreML.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
+      # ort has no prebuilt ONNX Runtime for Intel Macs. 1.23.2 is the last official one,
+      # so these tests use an older ONNX Runtime than the binaries we ship.
+      ORT_INTEL_VERSION: "1.23.2"
+      ORT_INTEL_SHA256: d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -210,13 +214,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: ${{ needs.changes.outputs.macos_scope != 'classic' && 'clippy' || '' }}
+          targets: aarch64-apple-darwin
 
       - name: Detect Xcode path for cache key
         id: xcode
         run: |
           xcode_path=$(cd "$(xcode-select -p)" && pwd -P)
           xcode_key=$(printf '%s' "$xcode_path" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
-          echo "key=macos-15-${xcode_key}" >> "$GITHUB_OUTPUT"
+          echo "key=macos-15-intel-${xcode_key}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -227,12 +232,25 @@ jobs:
 
       - name: Run platform-specific Clippy lints
         if: needs.changes.outputs.macos_scope != 'classic'
-        run: cargo clippy --all-targets -p oar-ocr-vl --features metal -- -D warnings
+        # Lint the Apple Silicon target, which is the one we ship.
+        run: cargo clippy --target aarch64-apple-darwin --all-targets -p oar-ocr-vl --features metal -- -D warnings
+
+      - name: Download ONNX Runtime for Intel
+        run: |
+          name="onnxruntime-osx-x86_64-${ORT_INTEL_VERSION}"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tgz" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_INTEL_VERSION}/$name.tgz"
+          echo "$ORT_INTEL_SHA256  $RUNNER_TEMP/$name.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$name.tgz" -C "$RUNNER_TEMP"
+          echo "ORT_LIB_LOCATION=$RUNNER_TEMP/$name/lib" >> "$GITHUB_ENV"
+          echo "ORT_PREFER_DYNAMIC_LINK=1" >> "$GITHUB_ENV"
 
       - name: Run tests in debug mode
         env:
           MACOS_SCOPE: ${{ needs.changes.outputs.macos_scope }}
         run: |
+          # Set here, not in env: macOS strips DYLD_* when it starts the step's shell.
+          export DYLD_LIBRARY_PATH="$ORT_LIB_LOCATION"
           case "${MACOS_SCOPE:-all}" in
             vl) cargo test -p oar-ocr-vl ;;
             classic) cargo test -p oar-ocr -p oar-ocr-cli -p oar-ocr-bench ;;
